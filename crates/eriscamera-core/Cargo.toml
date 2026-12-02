@@ -1,0 +1,18 @@
+[package]
+name = "eriscamera-core"
+description = "Platform-neutral session state, configuration, PSF cache, and engine orchestration for ErisCamera"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+eriscamera-depth.workspace = true
+eriscamera-image.workspace = true
+eriscamera-optics.workspace = true
+eriscamera-render.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true

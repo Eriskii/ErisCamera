@@ -1,0 +1,1897 @@
+//! Main-thread `AppState` and `AppController` orchestrating Metal rendering, async photo decoding,
+//! Core ML Depth Pro 2 inference, model downloads, exports, and modal AppKit panels.
+
+use std::cell::{OnceCell, RefCell};
+use std::fs;
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
+use std::thread;
+
+use dispatch2::DispatchQueue;
+use eriscamera_core::{
+    DepthEngineChoice, ErisCameraEngine, PhotoSession, estimate_depth_for_image, next_photo_id, prepend_banner_linear,
+    prepend_banner_rgba8, render_lens_banner_rgba8,
+};
+use eriscamera_depth::{DepthModelVariant, ModelComponent};
+use eriscamera_image::{
+    DecodeOptions, ExportFormat, ToneMapCurve, export_image, export_rgba8_display, load_photo, smart_export_format,
+};
+use eriscamera_optics::{
+    AberrationOverrides, Lens3dCamera, LensPrescription, PerspectiveMode, render_lens_3d_png, render_lens_3d_rgba,
+    render_psf_gallery_png, render_ray_diagram_png, zeiss_planar_50,
+};
+use eriscamera_render::{
+    BokehQuality, OpticalCharacterParams, OpticalRenderer, RenderParams, RenderSurface, RenderTiming, ViewMode,
+    ViewportTransform,
+};
+use objc2::rc::Retained;
+use objc2::{MainThreadMarker, MainThreadOnly, msg_send};
+use objc2_app_kit::{
+    NSAlert, NSAlertStyle, NSApplication, NSBox, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSSavePanel,
+    NSTextAlignment, NSView, NSWindow,
+};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_foundation::{NSArray, NSString, ns_string};
+use objc2_uniform_type_identifiers::{
+    UTType, UTTypeImage, UTTypeJPEG, UTTypeJSON, UTTypePNG, UTTypeRAWImage, UTTypeTIFF,
+};
+
+use crate::coords::{ViewportGeometry, next_focus_offset_uv, pan_by_delta, zoom_around_cursor};
+use crate::gui::controls::{Action, make_semantic_label};
+use crate::gui::inspector::{InspectorPanel, InspectorSyncState, UiAction, tier_label};
+use crate::gui::lens_editor::{LensEditorEvent, LensEditorWindow, make_lens_slug};
+use crate::gui::lens_viewer_3d::{LensViewer3dWindow, Render3dFn};
+use crate::gui::toolbar::ToolbarController;
+use crate::gui::viewport::{ViewportEvent, ViewportHudState, ViewportView};
+use crate::theme::{SIDEBAR_WIDTH, color_label, font_ui, format_window_title, weight_medium};
+
+thread_local! {
+    static ACTIVE_CONTROLLER: RefCell<Weak<AppController>> = const { RefCell::new(Weak::new()) };
+}
+
+/// Runs `f` on the AppKit main thread against the active [`AppController`].
+fn on_main_controller(f: impl FnOnce(&Rc<AppController>) + Send + 'static) {
+    DispatchQueue::main().exec_async(move || {
+        let ctrl = ACTIVE_CONTROLLER.with(|slot| slot.borrow().upgrade());
+        if let Some(ctrl) = ctrl {
+            f(&ctrl);
+        }
+    });
+}
+
+/// Live references to AppKit window, toolbar, and views synchronized with [`AppState`].
+pub struct UiHandles {
+    pub window: Retained<NSWindow>,
+    pub toolbar: ToolbarController,
+    pub viewport: Retained<ViewportView>,
+    pub divider: Retained<NSBox>,
+    pub inspector: InspectorPanel,
+}
+
+/// Owned snapshot extracted from [`AppState`] before touching any AppKit view so `self.state` is
+/// NEVER borrowed while AppKit callbacks or layout notifications can execute.
+struct UiSyncSnapshot {
+    window_title: String,
+    window_subtitle: String,
+    effective_view_mode: ViewMode,
+    advanced_mode: bool,
+    inspector: InspectorSyncState,
+    hud: ViewportHudState,
+}
+
+/// Mutable application state owned exclusively on the AppKit main thread.
+pub struct AppState {
+    pub engine: ErisCameraEngine,
+    pub renderer: OpticalRenderer,
+    pub surface: Option<RenderSurface<'static>>,
+    pub session: Option<PhotoSession>,
+    pub transform: ViewportTransform,
+    pub last_timing: Option<RenderTiming>,
+    pub status_message: Option<String>,
+    pub busy_depth: bool,
+    pub download_progress: Option<(ModelComponent, f32)>,
+    pub space_bypass_held: bool,
+    pub saved_split_x: f32,
+    pub load_generation: u64,
+}
+
+/// Shared main-thread controller coordinating all UI, GPU, and background worker actions.
+pub struct AppController {
+    mtm: MainThreadMarker,
+    state: RefCell<AppState>,
+    ui: OnceCell<UiHandles>,
+    lens_editor: OnceCell<LensEditorWindow>,
+    lens_viewer_3d: OnceCell<LensViewer3dWindow>,
+}
+
+impl AppController {
+    /// Initializes `ErisCameraEngine` and Metal `OpticalRenderer` on the main thread.
+    pub fn new(mtm: MainThreadMarker) -> Result<Rc<Self>, String> {
+        let engine = ErisCameraEngine::default();
+        let renderer =
+            OpticalRenderer::new_headless().map_err(|e| format!("failed to initialize Metal renderer: {e}"))?;
+
+        let state = AppState {
+            engine,
+            renderer,
+            surface: None,
+            session: None,
+            transform: ViewportTransform::default(),
+            last_timing: None,
+            status_message: None,
+            busy_depth: false,
+            download_progress: None,
+            space_bypass_held: false,
+            saved_split_x: 0.5,
+            load_generation: 0,
+        };
+
+        let ctrl = Rc::new(Self {
+            mtm,
+            state: RefCell::new(state),
+            ui: OnceCell::new(),
+            lens_editor: OnceCell::new(),
+            lens_viewer_3d: OnceCell::new(),
+        });
+        ACTIVE_CONTROLLER.with(|slot| *slot.borrow_mut() = Rc::downgrade(&ctrl));
+        Ok(ctrl)
+    }
+
+    /// Returns a cloned snapshot of the built-in optical lenses catalog.
+    pub fn lenses(&self) -> Vec<eriscamera_optics::LensPrescription> {
+        self.state.borrow().engine.lenses().to_vec()
+    }
+
+    /// Returns whether Advanced Optical Lab mode is currently enabled in user config.
+    pub fn advanced_mode(&self) -> bool {
+        self.state.borrow().engine.config.advanced_mode
+    }
+
+    /// Closes any auxiliary windows and detaches the Metal surface safely on main-window close.
+    pub fn on_main_window_will_close(&self) {
+        if let Some(editor) = self.lens_editor.get() {
+            editor.close();
+        }
+        if let Some(viewer) = self.lens_viewer_3d.get() {
+            viewer.close();
+        }
+        self.detach_surface();
+    }
+
+    /// Attaches constructed AppKit UI handles and initializes the Metal swapchain surface.
+    pub fn attach_ui(&self, handles: UiHandles) -> Result<(), String> {
+        let (raw_display, raw_window) = handles.viewport.raw_handles();
+        let (w_px, h_px) = handles.viewport.backing_size_px();
+        {
+            let mut st = self.state.borrow_mut();
+            // SAFETY: `handles.viewport` lives inside `self.ui` and outlives `st.surface` (we drop
+            // `st.surface` before `self.ui` on shutdown, or keep both alive for the process lifetime).
+            let surface = unsafe { st.renderer.create_surface_from_raw_handles(raw_display, raw_window, w_px, h_px) }
+                .map_err(|e| format!("failed to attach Metal surface: {e}"))?;
+            st.surface = Some(surface);
+        }
+        if self.ui.set(handles).is_err() {
+            return Err("UI handles already attached".to_string());
+        }
+        Ok(())
+    }
+
+    /// Detaches the Metal surface safely before window teardown.
+    pub fn detach_surface(&self) {
+        self.state.borrow_mut().surface = None;
+    }
+
+    /// Loads the built-in Studio HDR Sample scene immediately so live bokeh + reticle appear on launch.
+    pub fn load_studio_sample(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.load_generation = st.load_generation.wrapping_add(1);
+            st.busy_depth = false;
+            st.status_message = None;
+            st.transform = ViewportTransform::default();
+            match st.engine.load_studio_sample_session(1440, 960) {
+                Ok(session) => {
+                    st.session = Some(session);
+                }
+                Err(err) => {
+                    st.status_message = Some(format!("Sample error: {err}"));
+                }
+            }
+        }
+        self.render_and_sync();
+        self.sync_lens_editor_if_open();
+        self.sync_lens_3d_viewer_if_open();
+    }
+
+    /// Decodes a photograph and computes Apple Depth Pro 2 Core ML (or fallback) depth off the main thread.
+    pub fn open_photo_async(&self, path: PathBuf) {
+        let (generation, registry, config, decode_opts, photo_id) = {
+            let mut st = self.state.borrow_mut();
+            st.load_generation = st.load_generation.wrapping_add(1);
+            st.busy_depth = true;
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("photo");
+            st.status_message = Some(format!("Loading {fname} & estimating depth…"));
+            let opts = DecodeOptions {
+                target_color_space: st.engine.config.output_color_space,
+                sdr_highlight_expansion: st.engine.config.sdr_highlight_expansion,
+                exposure_bias_ev: 0.0,
+            };
+            (st.load_generation, st.engine.registry.clone(), st.engine.config.clone(), opts, next_photo_id())
+        };
+        self.sync_ui_only();
+
+        thread::spawn(move || {
+            let result = (|| -> Result<PhotoSession, String> {
+                let photo = load_photo(&path, &decode_opts).map_err(|e| e.to_string())?;
+                let (depth, using_fallback) = estimate_depth_for_image(
+                    &registry,
+                    &photo.image,
+                    &photo.metadata,
+                    DepthEngineChoice::Auto,
+                    config.depth_model,
+                    config.depth_resolution,
+                    false,
+                )
+                .map_err(|e| e.to_string())?;
+                let display_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("Untitled Photo").to_string();
+                Ok(PhotoSession::new(photo_id, Some(path), display_name, false, photo, depth, using_fallback, &config))
+            })();
+
+            on_main_controller(move |ctrl| {
+                let mut open_error = None;
+                {
+                    let mut st = ctrl.state.borrow_mut();
+                    if st.load_generation != generation {
+                        return;
+                    }
+                    st.busy_depth = false;
+                    match result {
+                        Ok(mut session) => {
+                            // Preserve currently selected lens / override / aperture / character if user already tuned them.
+                            if let Some(prev) = st.session.as_ref() {
+                                session.unconstrained_aperture = prev.unconstrained_aperture;
+                                if let Some(override_lens) = prev.active_lens_override.clone() {
+                                    session.select_lens_prescription(override_lens);
+                                } else {
+                                    st.engine.select_lens_for_session(&mut session, prev.selected_lens_id.as_deref());
+                                }
+                                session.set_f_stop(prev.f_stop);
+                                session.perspective_warp_override = prev.perspective_warp_override;
+                                session.distance_mapping = prev.distance_mapping;
+                                session.character = prev.character;
+                                session.show_lens_banner = prev.show_lens_banner;
+                            }
+                            st.session = Some(session);
+                            st.transform = ViewportTransform::default();
+                            st.status_message = None;
+                        }
+                        Err(err) => {
+                            st.status_message = Some(format!("Open failed: {err}"));
+                            open_error = Some(err);
+                        }
+                    }
+                }
+                ctrl.render_and_sync();
+                ctrl.sync_lens_3d_viewer_if_open();
+                if let Some(err) = open_error {
+                    ctrl.show_error_alert("Could Not Open Photo", &err);
+                }
+            });
+        });
+    }
+
+    /// Recomputes the depth map for the currently loaded session on a background thread.
+    pub fn rerun_depth_async(&self) {
+        let job = {
+            let mut st = self.state.borrow_mut();
+            let AppState { session, busy_depth, status_message, engine, .. } = &mut *st;
+            let Some(sess) = session.as_ref() else {
+                return;
+            };
+            *busy_depth = true;
+            let variant = engine.config.depth_model;
+            let res = engine.config.depth_resolution;
+            *status_message = Some(format!("Running Depth Pro 2 ({})…", tier_label(variant)));
+            (
+                sess.photo_id,
+                sess.full_photo.image.clone(),
+                sess.full_photo.metadata.clone(),
+                sess.is_studio_sample,
+                engine.registry.clone(),
+                variant,
+                res,
+            )
+        };
+        self.sync_ui_only();
+
+        let (orig_photo_id, image, metadata, is_studio, registry, variant, res) = job;
+        thread::spawn(move || {
+            let choice = if is_studio {
+                DepthEngineChoice::StudioSynthetic
+            } else if registry.is_installed(ModelComponent::Depth(variant)) {
+                DepthEngineChoice::DepthPro2(variant)
+            } else {
+                DepthEngineChoice::Auto
+            };
+            let result = estimate_depth_for_image(&registry, &image, &metadata, choice, variant, res, is_studio)
+                .map_err(|e| e.to_string());
+
+            on_main_controller(move |ctrl| {
+                {
+                    let mut st = ctrl.state.borrow_mut();
+                    st.busy_depth = false;
+                    match result {
+                        Ok((depth, using_fallback)) => {
+                            if let Some(session) = st.session.as_mut()
+                                && session.photo_id == orig_photo_id
+                            {
+                                session.update_depth(depth, using_fallback);
+                                // Bump photo_id so OpticalRenderer re-uploads the updated depth texture.
+                                session.photo_id = next_photo_id();
+                            }
+                            st.status_message = None;
+                        }
+                        Err(err) => {
+                            st.status_message = Some(format!("Depth error: {err}"));
+                        }
+                    }
+                }
+                ctrl.render_and_sync();
+            });
+        });
+    }
+
+    /// Downloads a Depth Pro 2 Core ML model component asynchronously with live UI progress.
+    pub fn download_model_async(&self, component: ModelComponent) {
+        let registry = {
+            let mut st = self.state.borrow_mut();
+            if st.download_progress.is_some() {
+                return;
+            }
+            st.download_progress = Some((component, 0.0));
+            st.status_message = Some(format!("Downloading {}…", component.display_name()));
+            st.engine.registry.clone()
+        };
+        self.sync_ui_only();
+
+        thread::spawn(move || {
+            let res = registry.download_component(component, |prog| {
+                let frac = prog.fraction();
+                on_main_controller(move |ctrl| {
+                    {
+                        let mut st = ctrl.state.borrow_mut();
+                        st.download_progress = Some((component, frac));
+                        st.status_message = Some(format!(
+                            "Downloading {}… {}%",
+                            component.display_name(),
+                            (frac * 100.0).round() as u32
+                        ));
+                    }
+                    ctrl.sync_ui_only();
+                });
+            });
+
+            on_main_controller(move |ctrl| {
+                let mut dl_err = None;
+                let mut should_rerun_depth = false;
+                {
+                    let mut st = ctrl.state.borrow_mut();
+                    st.download_progress = None;
+                    match res {
+                        Ok(_) => {
+                            st.status_message = Some(format!("Installed {}", component.display_name()));
+                            if let Some(session) = st.session.as_ref()
+                                && !session.is_studio_sample
+                                && session.using_fallback_depth
+                            {
+                                should_rerun_depth = true;
+                            }
+                        }
+                        Err(err) => {
+                            st.status_message = Some(format!("Download failed: {err}"));
+                            dl_err = Some(err.to_string());
+                        }
+                    }
+                }
+                ctrl.sync_ui_only();
+                if let Some(err) = dl_err {
+                    ctrl.show_error_alert("Depth Pro 2 Download Failed", &err);
+                } else if should_rerun_depth {
+                    ctrl.rerun_depth_async();
+                }
+            });
+        });
+    }
+
+    /// Handles UI actions emitted by the unified toolbar, inspector sidebar, or macOS menu bar.
+    pub fn handle_ui_action(&self, action: UiAction) {
+        match action {
+            // Modal dialogs & auxiliary windows MUST run with zero active RefCell borrows!
+            UiAction::OpenPhoto => {
+                if let Some(path) = self.prompt_open_photo() {
+                    self.open_photo_async(path);
+                }
+            }
+            UiAction::LoadStudioSample => self.load_studio_sample(),
+            UiAction::ExportPhoto => self.prompt_and_export_photo(),
+            UiAction::SaveRayDiagram => self.prompt_and_save_diagram(false),
+            UiAction::SavePsfGallery => self.prompt_and_save_diagram(true),
+            UiAction::SetViewMode(mode) => self.set_view_mode(mode),
+            UiAction::ToggleAdvancedMode => {
+                let next = !self.advanced_mode();
+                self.set_advanced_mode(next);
+            }
+            UiAction::SetAdvancedMode(enabled) => self.set_advanced_mode(enabled),
+            UiAction::OpenLensEditor => self.open_lens_editor(),
+            UiAction::OpenLens3dViewer => self.open_lens_3d_viewer(),
+            UiAction::ImportLens => self.prompt_import_lens(),
+            UiAction::ExportLens => self.prompt_export_lens(),
+
+            UiAction::SelectLens(lens_id) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    let AppState { engine, session, .. } = &mut *st;
+                    let changed = session.as_mut().is_some_and(|s| {
+                        let ok = engine.select_lens_for_session(s, lens_id.as_deref());
+                        if ok {
+                            s.perspective_warp_override = None;
+                        }
+                        ok
+                    });
+                    if changed {
+                        engine.config.default_lens_id = lens_id;
+                        if let Some(s) = session.as_ref() {
+                            engine.config.default_aperture = s.f_stop;
+                        }
+                        let _ = engine.config.save();
+                    }
+                }
+                self.render_and_sync();
+                self.sync_lens_editor_if_open();
+                self.sync_lens_3d_viewer_if_open();
+            }
+            UiAction::SelectAperture(f_stop) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        s.set_f_stop(f_stop);
+                        st.engine.config.default_aperture = s.f_stop;
+                        let _ = st.engine.config.save();
+                    }
+                }
+                self.render_and_sync();
+                self.sync_lens_editor_if_open();
+                self.sync_lens_3d_viewer_if_open();
+            }
+            UiAction::SetDistanceMapping(mapping) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        s.distance_mapping = mapping;
+                    }
+                    st.engine.config.distance_mapping = mapping;
+                    let _ = st.engine.config.save();
+                }
+                self.render_and_sync();
+            }
+            UiAction::ResetFocus => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        s.reset_focus();
+                    }
+                }
+                self.render_and_sync();
+            }
+            UiAction::SetVignetting(v) => {
+                self.edit_character(|c| c.vignetting_strength = v.clamp(0.0, 1.5));
+            }
+            UiAction::SetDistortion(v) => {
+                self.edit_character(|c| c.distortion_strength = v.clamp(0.0, 1.5));
+            }
+            UiAction::SetVeilingGlare(v) => {
+                self.edit_character(|c| c.veiling_glare_strength = v.clamp(0.0, 2.0));
+            }
+            UiAction::SetHighlightRolloff(v) => {
+                self.edit_character(|c| c.highlight_rolloff = v.clamp(0.0, 1.0));
+            }
+            UiAction::SetGrain(v) => {
+                self.edit_character(|c| c.grain_strength = v.clamp(0.0, 1.0));
+            }
+            UiAction::SetMicroContrast(v) => {
+                self.edit_character(|c| c.micro_contrast_strength = v.clamp(0.0, 1.5));
+            }
+            UiAction::SetExposureEv(v) => {
+                self.edit_character(|c| c.exposure_ev = v.clamp(-3.0, 3.0));
+            }
+            UiAction::SetToneMap(curve) => {
+                self.edit_character(|c| c.tonemap_curve = curve);
+                self.sync_ui_only();
+            }
+            UiAction::SetShowLensBanner(enabled) => self.set_show_lens_banner(enabled),
+            UiAction::ToggleShowLensBanner => {
+                let next = {
+                    let st = self.state.borrow();
+                    !st.session.as_ref().map_or(st.engine.config.show_lens_banner, |s| s.show_lens_banner)
+                };
+                self.set_show_lens_banner(next);
+            }
+            UiAction::ResetCharacter => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        s.character = OpticalCharacterParams::default();
+                    }
+                }
+                self.render_and_sync();
+            }
+            UiAction::SelectDepthModel(variant) => {
+                let should_rerun = {
+                    let mut st = self.state.borrow_mut();
+                    st.engine.config.depth_model = variant;
+                    let _ = st.engine.config.save();
+                    let installed = st.engine.registry.is_installed(ModelComponent::Depth(variant));
+                    installed && st.session.as_ref().is_some_and(|s| !s.is_studio_sample)
+                };
+                self.sync_ui_only();
+                if should_rerun {
+                    self.rerun_depth_async();
+                }
+            }
+            UiAction::SelectDepthResolution(res) => {
+                let should_rerun = {
+                    let mut st = self.state.borrow_mut();
+                    st.engine.config.depth_resolution = res;
+                    let _ = st.engine.config.save();
+                    let variant = st.engine.config.depth_model;
+                    let installed = st.engine.registry.is_installed(ModelComponent::Depth(variant));
+                    installed && st.session.as_ref().is_some_and(|s| !s.is_studio_sample)
+                };
+                self.sync_ui_only();
+                if should_rerun {
+                    self.rerun_depth_async();
+                }
+            }
+            UiAction::DownloadModel(comp) => self.download_model_async(comp),
+            UiAction::RerunDepth => self.rerun_depth_async(),
+
+            // --- Advanced Optical Lab controls ---
+            UiAction::SetUnconstrainedAperture(enabled) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        s.unconstrained_aperture = enabled;
+                        let cur_f = s.f_stop;
+                        s.set_f_stop(cur_f);
+                    }
+                }
+                self.render_and_sync();
+                self.sync_lens_editor_if_open();
+                self.sync_lens_3d_viewer_if_open();
+            }
+            UiAction::SetContinuousAperture { f_stop, is_live_drag } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        if !s.unconstrained_aperture
+                            && s.active_lens().is_some_and(|l| f_stop < l.max_aperture as f32 - 0.01)
+                        {
+                            s.unconstrained_aperture = true;
+                        }
+                        s.set_f_stop(f_stop);
+                    }
+                }
+                self.render_frame_live(is_live_drag);
+                self.sync_ui_only();
+                self.sync_lens_editor_if_open();
+                self.sync_lens_3d_viewer_if_open();
+            }
+            UiAction::SetEntrancePupilOverrideEnabled(enabled) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut()
+                        && let Some(mut lens) = s.active_lens()
+                    {
+                        if enabled {
+                            let p = lens.analyze_paraxial();
+                            let default_diam =
+                                (lens.effective_ep_radius_mm(&p, f64::from(s.f_stop)) * 2.0).clamp(1.0, 500.0);
+                            lens.entrance_pupil_override_mm = Some(default_diam);
+                        } else {
+                            lens.entrance_pupil_override_mm = None;
+                        }
+                        s.active_lens_override = Some(lens);
+                    }
+                }
+                self.render_and_sync();
+                self.sync_lens_editor_if_open();
+                self.sync_lens_3d_viewer_if_open();
+            }
+            UiAction::SetEntrancePupilDiameter { diameter_mm, is_live_drag } => {
+                self.edit_active_lens_live(is_live_drag, |lens| {
+                    lens.entrance_pupil_override_mm = Some(diameter_mm.clamp(1.0, 500.0));
+                });
+            }
+            UiAction::SetIrisBlades { blades, is_live_drag } => {
+                self.edit_active_lens_live(is_live_drag, |lens| {
+                    lens.iris.blades = blades.clamp(3, 16);
+                });
+            }
+            UiAction::SetIrisRoundness { roundness, is_live_drag } => {
+                self.edit_active_lens_live(is_live_drag, |lens| {
+                    lens.iris.roundness = roundness.clamp(0.0, 1.0);
+                });
+            }
+            UiAction::AddFocusPointAuto => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        let existing: Vec<[f32; 2]> = s.all_focus_points().into_iter().map(|p| p.uv).collect();
+                        let next_uv = next_focus_offset_uv(&existing);
+                        s.add_focus_point(next_uv[0], next_uv[1]);
+                    }
+                }
+                self.render_and_sync();
+            }
+            UiAction::RemoveLastFocusPoint => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut()
+                        && !s.extra_focus_points.is_empty()
+                    {
+                        s.extra_focus_points.pop();
+                    }
+                }
+                self.render_and_sync();
+            }
+            UiAction::ClearExtraFocusPoints => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        s.clear_extra_focus_points();
+                    }
+                }
+                self.render_and_sync();
+            }
+            UiAction::SetPerspectiveMode(mode) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        let warp = match mode {
+                            PerspectiveMode::Entocentric => 0.0,
+                            PerspectiveMode::Telecentric => -0.55,
+                            PerspectiveMode::Hypercentric => 0.72,
+                        };
+                        s.perspective_warp_override = Some(warp);
+                    }
+                }
+                self.render_and_sync();
+            }
+            UiAction::SetPerspectiveWarp(warp) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        s.perspective_warp_override = Some(warp.clamp(-1.0, 1.0));
+                    }
+                }
+                self.render_frame_only();
+                self.sync_ui_only();
+            }
+            UiAction::SetAberrationSpherical { value, is_live_drag } => {
+                self.edit_active_lens_live(is_live_drag, |l| l.aberrations.spherical = value.clamp(-2.0, 2.0));
+            }
+            UiAction::SetAberrationComa { value, is_live_drag } => {
+                self.edit_active_lens_live(is_live_drag, |l| l.aberrations.coma = value.clamp(-2.0, 2.0));
+            }
+            UiAction::SetAberrationAstigmatism { value, is_live_drag } => {
+                self.edit_active_lens_live(is_live_drag, |l| l.aberrations.astigmatism = value.clamp(-2.0, 2.0));
+            }
+            UiAction::SetAberrationLoca { value, is_live_drag } => {
+                self.edit_active_lens_live(is_live_drag, |l| l.aberrations.loca = value.clamp(-2.0, 2.0));
+            }
+            UiAction::SetAberrationLateralCa { value, is_live_drag } => {
+                self.edit_active_lens_live(is_live_drag, |l| l.aberrations.lateral_ca = value.clamp(-2.0, 2.0));
+            }
+            UiAction::SetAberrationFieldCurvature { value, is_live_drag } => {
+                self.edit_active_lens_live(is_live_drag, |l| l.aberrations.field_curvature = value.clamp(-2.0, 2.0));
+            }
+            UiAction::SetAberrationCatsEye { value, is_live_drag } => {
+                self.edit_active_lens_live(is_live_drag, |l| l.aberrations.cats_eye_boost = value.clamp(0.0, 2.0));
+            }
+            UiAction::ResetAberrations => {
+                self.edit_active_lens_live(false, |l| l.aberrations = AberrationOverrides::default());
+            }
+        }
+    }
+
+    /// Handles interactive viewport mouse, zoom, pan, keyboard, resize, and drag-and-drop events.
+    pub fn handle_viewport_event(&self, event: ViewportEvent) {
+        match event {
+            ViewportEvent::Resize { width_px, height_px } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    let AppState { renderer, surface, .. } = &mut *st;
+                    if let Some(surf) = surface.as_mut() {
+                        renderer.resize_surface(surf, width_px, height_px);
+                    }
+                }
+                self.present_current_frame();
+            }
+            ViewportEvent::FocusUv { u, v } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if !st.busy_depth && st.download_progress.is_none() {
+                        st.status_message = None;
+                    }
+                    if let Some(s) = st.session.as_mut() {
+                        s.set_focus_uv(u, v);
+                    }
+                }
+                self.render_and_sync();
+            }
+            ViewportEvent::AddFocusPoint { u, v } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if !st.busy_depth && st.download_progress.is_none() {
+                        st.status_message = None;
+                    }
+                    if let Some(s) = st.session.as_mut() {
+                        s.add_focus_point(u, v);
+                    }
+                }
+                self.render_and_sync();
+            }
+            ViewportEvent::MoveFocusPoint { index, u, v } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if !st.busy_depth && st.download_progress.is_none() {
+                        st.status_message = None;
+                    }
+                    if let Some(s) = st.session.as_mut() {
+                        s.set_focus_point_uv(index, u, v);
+                    }
+                }
+                self.render_and_sync();
+            }
+            ViewportEvent::RemoveFocusPoint(index) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        s.remove_focus_point(index);
+                    }
+                }
+                self.render_and_sync();
+            }
+            ViewportEvent::SplitX(x) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    let clamped = x.clamp(0.02, 0.98);
+                    st.saved_split_x = clamped;
+                    if let Some(s) = st.session.as_mut() {
+                        s.view_mode = ViewMode::SplitCompare { split_x: clamped };
+                    }
+                }
+                self.render_and_sync();
+            }
+            ViewportEvent::ZoomAround { cursor_top, factor } => {
+                let view_size = self.viewport_size_pt();
+                {
+                    let mut st = self.state.borrow_mut();
+                    let banner_h = st.renderer.top_banner_height() as f32;
+                    if let Some(s) = st.session.as_ref() {
+                        let geom = ViewportGeometry {
+                            view_w: view_size.0,
+                            view_h: view_size.1,
+                            img_w: s.preview_image.width as f32,
+                            img_h: s.preview_image.height as f32,
+                            banner_h,
+                            transform: st.transform,
+                        };
+                        st.transform = zoom_around_cursor(cursor_top, factor, geom);
+                    }
+                }
+                self.present_current_frame();
+                self.sync_hud_only();
+            }
+            ViewportEvent::PanDelta { dx_pt, dy_top_pt } => {
+                let view_size = self.viewport_size_pt();
+                {
+                    let mut st = self.state.borrow_mut();
+                    let banner_h = st.renderer.top_banner_height() as f32;
+                    if let Some(s) = st.session.as_ref() {
+                        let geom = ViewportGeometry {
+                            view_w: view_size.0,
+                            view_h: view_size.1,
+                            img_w: s.preview_image.width as f32,
+                            img_h: s.preview_image.height as f32,
+                            banner_h,
+                            transform: st.transform,
+                        };
+                        st.transform = pan_by_delta(dx_pt, dy_top_pt, geom);
+                    }
+                }
+                self.present_current_frame();
+                self.sync_hud_only();
+            }
+            ViewportEvent::ResetZoom => {
+                self.state.borrow_mut().transform = ViewportTransform::default();
+                self.present_current_frame();
+                self.sync_hud_only();
+            }
+            ViewportEvent::ResetFocus => self.handle_ui_action(UiAction::ResetFocus),
+            ViewportEvent::SelectViewMode(mode) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    let resolved = match mode {
+                        ViewMode::SplitCompare { .. } => ViewMode::SplitCompare { split_x: st.saved_split_x },
+                        other => other,
+                    };
+                    if let Some(s) = st.session.as_mut() {
+                        s.view_mode = resolved;
+                    }
+                }
+                self.render_and_sync();
+            }
+            ViewportEvent::SpaceBypassHeld(held) => {
+                self.state.borrow_mut().space_bypass_held = held;
+                self.render_and_sync();
+            }
+            ViewportEvent::DropFile(path) => self.open_photo_async(path),
+        }
+    }
+
+    /// Selects a view mode directly (used by toolbar segmented control and menu bar items).
+    pub fn set_view_mode(&self, mode: ViewMode) {
+        self.handle_viewport_event(ViewportEvent::SelectViewMode(mode));
+    }
+
+    /// Clears held Space-bypass if the window loses key focus (zero RefCell borrows held).
+    pub fn on_window_resign_key(&self) {
+        if let Some(ui) = self.ui.get() {
+            ui.viewport.release_space_bypass();
+        }
+    }
+
+    /// Relayouts viewport, vertical separator, and vibrancy sidebar using full & safe content heights.
+    pub fn layout_for_window(&self, full_w: f64, full_h: f64, safe_h: f64) {
+        if let Some(ui) = self.ui.get() {
+            let vp_w = (full_w - SIDEBAR_WIDTH - 1.0).max(1.0);
+            ui.viewport.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(vp_w, safe_h)));
+            ui.divider.setFrame(CGRect::new(CGPoint::new(vp_w, 0.0), CGSize::new(1.0, full_h)));
+            ui.inspector.layout_for_bounds(vp_w + 1.0, full_h, safe_h);
+        }
+        self.sync_hud_only();
+    }
+
+    fn edit_character(&self, f: impl FnOnce(&mut OpticalCharacterParams)) {
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(s) = st.session.as_mut() {
+                f(&mut s.character);
+            }
+        }
+        self.render_frame_only();
+        self.sync_hud_only();
+    }
+
+    fn set_advanced_mode(&self, enabled: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.engine.config.advanced_mode = enabled;
+            let _ = st.engine.config.save();
+        }
+        self.sync_ui_only();
+    }
+
+    fn set_show_lens_banner(&self, enabled: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.engine.config.show_lens_banner = enabled;
+            if let Some(s) = st.session.as_mut() {
+                s.show_lens_banner = enabled;
+            }
+            let _ = st.engine.config.save();
+        }
+        self.render_and_sync();
+    }
+
+    /// Opens or focuses the floating native macOS Lens Lab Optical Designer window.
+    pub fn open_lens_editor(&self) {
+        let (initial_lens, f_stop, presets) = {
+            let st = self.state.borrow();
+            let lens = st.session.as_ref().and_then(PhotoSession::active_lens).unwrap_or_else(zeiss_planar_50);
+            let f_stop = st.session.as_ref().map_or(1.4, |s| s.f_stop);
+            (lens, f_stop, st.engine.all_lenses())
+        };
+
+        if let Some(editor) = self.lens_editor.get() {
+            editor.sync_from_session(Some(&initial_lens), f_stop, presets);
+            editor.show();
+            return;
+        }
+
+        let mtm = self.mtm;
+        let editor = LensEditorWindow::new(mtm, initial_lens, f_stop, presets, move |event| {
+            let ctrl = ACTIVE_CONTROLLER.with(|slot| slot.borrow().upgrade());
+            let Some(ctrl) = ctrl else {
+                return;
+            };
+            match event {
+                LensEditorEvent::LiveEdit { lens, is_live_drag } => ctrl.apply_live_lens_edit(lens, is_live_drag),
+                LensEditorEvent::Open3dViewer => ctrl.open_lens_3d_viewer(),
+                LensEditorEvent::ImportLens => ctrl.prompt_import_lens(),
+                LensEditorEvent::ExportLens(lens) => ctrl.prompt_export_lens_prescription(&lens),
+                LensEditorEvent::SaveToLibrary(lens) => ctrl.save_lens_to_library(lens),
+            }
+        });
+        editor.show();
+        let _ = self.lens_editor.set(editor);
+    }
+
+    /// Opens or focuses the floating interactive 3D Lens Viewer window.
+    pub fn open_lens_3d_viewer(&self) {
+        let (lens, f_stop) = {
+            let st = self.state.borrow();
+            let lens = st.session.as_ref().and_then(PhotoSession::active_lens).unwrap_or_else(zeiss_planar_50);
+            let f_stop = st.session.as_ref().map_or(1.4, |s| s.f_stop);
+            (lens, f_stop)
+        };
+
+        if let Some(viewer) = self.lens_viewer_3d.get() {
+            viewer.sync_lens(&lens, f_stop);
+            viewer.show();
+            return;
+        }
+
+        let render_fn: Render3dFn = Rc::new(|lens, f_stop, w, h, yaw_deg, pitch_deg, cutaway, show_rays| {
+            render_lens_3d_rgba(
+                lens,
+                f_stop,
+                w,
+                h,
+                Lens3dCamera { yaw_deg, pitch_deg, cutaway, show_rays, background_rgba: [10, 15, 26, 255] },
+            )
+        });
+
+        let viewer = LensViewer3dWindow::new(
+            self.mtm,
+            lens,
+            f_stop,
+            render_fn,
+            move |yaw_deg, pitch_deg, cutaway, show_rays| {
+                let ctrl = ACTIVE_CONTROLLER.with(|slot| slot.borrow().upgrade());
+                if let Some(ctrl) = ctrl {
+                    ctrl.prompt_and_save_3d_png(Lens3dCamera {
+                        yaw_deg,
+                        pitch_deg,
+                        cutaway,
+                        show_rays,
+                        background_rgba: [10, 15, 26, 255],
+                    });
+                }
+            },
+        );
+        viewer.show();
+        let _ = self.lens_viewer_3d.set(viewer);
+    }
+
+    /// Applies a live lens edit from the Lens Lab window directly onto the active session and
+    /// renders the live Metal viewport via fast RAM-only PSF tracing during drags.
+    pub fn apply_live_lens_edit(&self, edited_lens: LensPrescription, is_live_drag: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(s) = st.session.as_mut() {
+                let cur_f = s.f_stop;
+                s.selected_lens_id = Some(edited_lens.id.clone());
+                s.active_lens_override = Some(edited_lens);
+                s.set_f_stop(cur_f);
+            }
+        }
+        self.render_frame_live(is_live_drag);
+        self.sync_ui_only();
+        self.sync_lens_3d_viewer_if_open();
+    }
+
+    fn edit_active_lens_live(&self, is_live_drag: bool, f: impl FnOnce(&mut LensPrescription)) {
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(s) = st.session.as_mut()
+                && let Some(mut lens) = s.active_lens()
+            {
+                f(&mut lens);
+                s.active_lens_override = Some(lens);
+            }
+        }
+        self.render_frame_live(is_live_drag);
+        self.sync_ui_only();
+        self.sync_lens_editor_if_open();
+        self.sync_lens_3d_viewer_if_open();
+    }
+
+    fn sync_lens_editor_if_open(&self) {
+        let Some(editor) = self.lens_editor.get() else {
+            return;
+        };
+        let (active_lens, f_stop, presets) = {
+            let st = self.state.borrow();
+            let lens = st.session.as_ref().and_then(PhotoSession::active_lens);
+            let f_stop = st.session.as_ref().map_or(1.4, |s| s.f_stop);
+            (lens, f_stop, st.engine.all_lenses())
+        };
+        editor.sync_from_session(active_lens.as_ref(), f_stop, presets);
+    }
+
+    fn sync_lens_3d_viewer_if_open(&self) {
+        let Some(viewer) = self.lens_viewer_3d.get() else {
+            return;
+        };
+        let (active_lens, f_stop) = {
+            let st = self.state.borrow();
+            let lens = st.session.as_ref().and_then(PhotoSession::active_lens);
+            let f_stop = st.session.as_ref().map_or(1.4, |s| s.f_stop);
+            (lens, f_stop)
+        };
+        if let Some(lens) = active_lens {
+            viewer.sync_lens(&lens, f_stop);
+        }
+    }
+
+    fn save_lens_to_library(&self, mut lens: LensPrescription) {
+        let result = {
+            let mut st = self.state.borrow_mut();
+            if let Some(s) = st.session.as_ref() {
+                bake_session_perspective_into_lens(s, &mut lens);
+            }
+            if lens.id.trim().is_empty() {
+                lens.id = make_lens_slug(&lens.full_name);
+            }
+            let res = st.engine.save_custom_lens(lens.clone()).map_err(|e| e.to_string());
+            if res.is_ok() {
+                if let Some(s) = st.session.as_mut() {
+                    s.select_lens_prescription(lens.clone());
+                }
+                st.engine.config.default_lens_id = Some(lens.id.clone());
+                let _ = st.engine.config.save();
+                st.status_message = Some(format!("Saved '{}' to Library", lens.full_name));
+            }
+            res
+        };
+        match result {
+            Ok(_) => {
+                self.render_and_sync();
+                self.sync_lens_editor_if_open();
+                self.sync_lens_3d_viewer_if_open();
+            }
+            Err(err) => {
+                self.show_error_alert("Could Not Save Lens", &err);
+            }
+        }
+    }
+
+    fn viewport_size_pt(&self) -> (f32, f32) {
+        self.ui
+            .get()
+            .map(|u| {
+                let sz = u.viewport.bounds().size;
+                (sz.width.max(1.0) as f32, sz.height.max(1.0) as f32)
+            })
+            .unwrap_or((1000.0, 780.0))
+    }
+
+    /// Runs GPU optical rendering for the active session, presents onto the Metal surface, and
+    /// syncs all native AppKit chrome, toolbar, inspector, and HUD overlays.
+    pub fn render_and_sync(&self) {
+        self.render_frame_only();
+        self.sync_ui_only();
+    }
+
+    fn render_frame_only(&self) {
+        self.render_frame_live(false);
+    }
+
+    fn render_frame_live(&self, fast_live: bool) {
+        let banner_h = {
+            let mut st = self.state.borrow_mut();
+            let AppState { engine, renderer, surface, session, transform, last_timing, space_bypass_held, .. } =
+                &mut *st;
+            let Some(sess) = session.as_ref() else {
+                return;
+            };
+
+            if *space_bypass_held {
+                let upload_id = sess.photo_id.wrapping_mul(2);
+                if renderer.upload_photo(upload_id, &sess.preview_image, &sess.preview_depth).is_ok() {
+                    let mut params = sess.build_render_params(BokehQuality::Interactive);
+                    params.view_mode = ViewMode::Bypass;
+                    if let Ok(timing) = renderer.render_to_texture(&params) {
+                        *last_timing = Some(timing);
+                    }
+                    if let Some(surf) = surface.as_mut() {
+                        let _ = renderer.present_to_surface(surf, *transform);
+                    }
+                }
+            } else if let Ok(timing) = engine.render_session_to_texture_live(renderer, sess, fast_live) {
+                *last_timing = Some(timing);
+                if let Some(surf) = surface.as_mut() {
+                    let _ = renderer.present_to_surface(surf, *transform);
+                }
+            }
+            renderer.top_banner_height()
+        };
+        if let Some(ui) = self.ui.get() {
+            ui.viewport.set_banner_height(banner_h);
+        }
+    }
+
+    fn present_current_frame(&self) {
+        let mut st = self.state.borrow_mut();
+        let AppState { renderer, surface, transform, .. } = &mut *st;
+        if let Some(surf) = surface.as_mut()
+            && renderer.photo_dimensions().is_some()
+        {
+            let _ = renderer.present_to_surface(surf, *transform);
+        }
+    }
+
+    fn sync_ui_only(&self) {
+        // Build owned snapshot inside tight borrow scope, then drop `st` BEFORE calling AppKit!
+        let snapshot = {
+            let st = self.state.borrow();
+            st.session.as_ref().map(|sess| build_ui_sync_snapshot(&st, sess))
+        };
+        let (Some(snap), Some(ui)) = (snapshot, self.ui.get()) else {
+            return;
+        };
+
+        ui.window.setTitle(&NSString::from_str(&snap.window_title));
+        ui.window.setSubtitle(&NSString::from_str(&snap.window_subtitle));
+        ui.toolbar.sync_view_mode(snap.effective_view_mode);
+        ui.toolbar.sync_advanced_mode(snap.advanced_mode);
+        ui.inspector.sync(&snap.inspector);
+        ui.viewport.update_hud(snap.hud);
+    }
+
+    fn sync_hud_only(&self) {
+        let hud = {
+            let st = self.state.borrow();
+            st.session.as_ref().map(|sess| build_hud_state(&st, sess))
+        };
+        if let (Some(hud), Some(ui)) = (hud, self.ui.get()) {
+            ui.viewport.update_hud(hud);
+        }
+    }
+
+    /// Presents a filtered macOS `NSOpenPanel` (called strictly with zero RefCell borrows held).
+    fn prompt_open_photo(&self) -> Option<PathBuf> {
+        let panel = NSOpenPanel::openPanel(self.mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(false);
+        panel.setTitle(Some(ns_string!("Open Photograph")));
+        panel.setMessage(Some(ns_string!("Select a RAW, DNG, HEIC, JPEG, PNG, or TIFF photograph.")));
+
+        let img_type: &UTType = unsafe { UTTypeImage };
+        let raw_type: &UTType = unsafe { UTTypeRAWImage };
+        let allowed = NSArray::from_slice(&[img_type, raw_type]);
+        unsafe {
+            let _: () = msg_send![&*panel, setAllowedContentTypes: &*allowed];
+        }
+
+        NSApplication::sharedApplication(self.mtm).activate();
+        if panel.runModal() != NSModalResponseOK {
+            return None;
+        }
+        panel.URL()?.path().map(|p| PathBuf::from(p.to_string()))
+    }
+
+    /// Presents an `NSSavePanel` with a smart format selector, renders full-resolution on Metal,
+    /// and writes the file off-thread.
+    fn prompt_and_export_photo(&self) {
+        let (suggested_stem, default_format) = {
+            let st = self.state.borrow();
+            let Some(sess) = st.session.as_ref() else {
+                return;
+            };
+            let stem = sess
+                .source_path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .map(|s| format!("{s}-eriscamera"))
+                .unwrap_or_else(|| "eriscamera-render".to_string());
+            let fmt = smart_export_format(sess.source_path.as_deref(), sess.full_photo.metadata.is_raw);
+            (stem, fmt)
+        };
+
+        let default_idx: isize = match default_format {
+            ExportFormat::Jpeg { .. } => 0,
+            ExportFormat::Heic { .. } => 1,
+            ExportFormat::Png8 => 2,
+            ExportFormat::Png16 => 3,
+            ExportFormat::Tiff16 => 4,
+        };
+        let default_ext = default_format.file_extension();
+
+        let format_for_idx = |idx: isize| -> (ExportFormat, &'static str) {
+            match idx {
+                1 => (ExportFormat::Heic { quality: 90 }, "heic"),
+                2 => (ExportFormat::Png8, "png"),
+                3 => (ExportFormat::Png16, "png"),
+                4 => (ExportFormat::Tiff16, "tiff"),
+                _ => (ExportFormat::Jpeg { quality: 92 }, "jpg"),
+            }
+        };
+
+        let apply_panel_format = |panel: &NSSavePanel, idx: isize| {
+            let (_, ext) = format_for_idx(idx);
+            let heic_ut = UTType::typeWithIdentifier(ns_string!("public.heic"));
+            let ut_ref: Option<&UTType> = match idx {
+                1 => heic_ut.as_deref(),
+                2 | 3 => Some(unsafe { UTTypePNG }),
+                4 => Some(unsafe { UTTypeTIFF }),
+                _ => Some(unsafe { UTTypeJPEG }),
+            };
+            if let Some(ut) = ut_ref {
+                let arr = NSArray::from_slice(&[ut]);
+                unsafe {
+                    let _: () = msg_send![panel, setAllowedContentTypes: &*arr];
+                }
+            }
+            let current_name = panel.nameFieldStringValue().to_string();
+            let current_stem = PathBuf::from(&current_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&suggested_stem)
+                .to_string();
+            panel.setNameFieldStringValue(&NSString::from_str(&format!("{current_stem}.{ext}")));
+        };
+
+        // Run NSSavePanel strictly outside any RefCell borrow!
+        let panel = NSSavePanel::savePanel(self.mtm);
+        panel.setTitle(Some(ns_string!("Export Rendered Photograph")));
+        panel.setNameFieldStringValue(&NSString::from_str(&format!("{suggested_stem}.{default_ext}")));
+
+        // Format selector accessory view using native semantic `labelColor` for Light & Dark Mode.
+        let acc = NSView::initWithFrame(NSView::alloc(self.mtm), CGRect::new(CGPoint::ZERO, CGSize::new(330.0, 38.0)));
+        let lbl = make_semantic_label(
+            self.mtm,
+            "Format:",
+            &font_ui(12.0, weight_medium()),
+            &color_label(),
+            NSTextAlignment::Right,
+        );
+        lbl.setFrame(CGRect::new(CGPoint::new(6.0, 10.0), CGSize::new(64.0, 18.0)));
+        acc.addSubview(&lbl);
+
+        let popup = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(self.mtm),
+            CGRect::new(CGPoint::new(76.0, 6.0), CGSize::new(244.0, 26.0)),
+            false,
+        );
+        let titles = [
+            NSString::from_str("JPEG (92% · Compact)"),
+            NSString::from_str("HEIC (90% · Apple Compact)"),
+            NSString::from_str("PNG 8-bit (Lossless)"),
+            NSString::from_str("PNG 16-bit (Archival)"),
+            NSString::from_str("TIFF 16-bit (Archival)"),
+        ];
+        popup.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
+        popup.selectItemAtIndex(default_idx);
+        apply_panel_format(&panel, default_idx);
+
+        let panel_ref = panel.clone();
+        let popup_ref = popup.clone();
+        let stem_clone = suggested_stem.clone();
+        let popup_action = Action::new(self.mtm, move || {
+            let idx = popup_ref.indexOfSelectedItem();
+            let (_, ext) = match idx {
+                1 => (ExportFormat::Heic { quality: 90 }, "heic"),
+                2 => (ExportFormat::Png8, "png"),
+                3 => (ExportFormat::Png16, "png"),
+                4 => (ExportFormat::Tiff16, "tiff"),
+                _ => (ExportFormat::Jpeg { quality: 92 }, "jpg"),
+            };
+            let heic_ut = UTType::typeWithIdentifier(ns_string!("public.heic"));
+            let ut_ref: Option<&UTType> = match idx {
+                1 => heic_ut.as_deref(),
+                2 | 3 => Some(unsafe { UTTypePNG }),
+                4 => Some(unsafe { UTTypeTIFF }),
+                _ => Some(unsafe { UTTypeJPEG }),
+            };
+            if let Some(ut) = ut_ref {
+                let arr = NSArray::from_slice(&[ut]);
+                unsafe {
+                    let _: () = msg_send![&*panel_ref, setAllowedContentTypes: &*arr];
+                }
+            }
+            let current_name = panel_ref.nameFieldStringValue().to_string();
+            let cur_stem = PathBuf::from(&current_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&stem_clone)
+                .to_string();
+            panel_ref.setNameFieldStringValue(&NSString::from_str(&format!("{cur_stem}.{ext}")));
+        });
+        unsafe {
+            popup.setTarget(Some(&popup_action));
+            popup.setAction(Some(objc2::sel!(run:)));
+        }
+
+        acc.addSubview(&popup);
+        panel.setAccessoryView(Some(&acc));
+
+        NSApplication::sharedApplication(self.mtm).activate();
+        let response = panel.runModal();
+        drop(popup_action);
+        if response != NSModalResponseOK {
+            return;
+        }
+        let Some(mut out_path) = panel.URL().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string())) else {
+            return;
+        };
+
+        let (format, ext) = format_for_idx(popup.indexOfSelectedItem());
+        out_path.set_extension(ext);
+
+        // Render full-resolution buffer on Metal, then encode + write off-thread.
+        let render_res = {
+            let mut st = self.state.borrow_mut();
+            let AppState { engine, renderer, session, status_message, .. } = &mut *st;
+            let Some(sess) = session.as_ref() else {
+                return;
+            };
+            *status_message = Some("Exporting full-resolution…".to_string());
+            let res = engine.render_session_readback(renderer, sess, true);
+            (
+                res,
+                sess.view_mode,
+                sess.selected_lens_id.is_none(),
+                sess.character.tonemap_curve,
+                sess.character.highlight_rolloff,
+                sess.output_color_space,
+                sess.show_lens_banner,
+                sess.active_lens(),
+                sess.f_stop,
+                sess.focus_distance_m,
+            )
+        };
+        self.sync_ui_only();
+
+        let (
+            readback,
+            view_mode,
+            is_bypass_lens,
+            curve,
+            rolloff,
+            color_space,
+            show_lens_banner,
+            active_lens,
+            f_stop,
+            focus_distance_m,
+        ) = render_res;
+        match readback {
+            Ok(rendered) => {
+                let (tonemap, eff_rolloff) = match view_mode {
+                    ViewMode::DepthHeatmap => (ToneMapCurve::None, 0.0),
+                    ViewMode::Bypass => (ToneMapCurve::Natural, 1.0),
+                    _ if is_bypass_lens => (ToneMapCurve::Natural, 1.0),
+                    _ => (curve, rolloff),
+                };
+                thread::spawn(move || {
+                    let banner = if show_lens_banner {
+                        Some(render_lens_banner_rgba8(
+                            active_lens.as_ref(),
+                            f_stop,
+                            focus_distance_m,
+                            rendered.linear.width,
+                            rendered.linear.height,
+                        ))
+                    } else {
+                        None
+                    };
+                    let enc = match format {
+                        ExportFormat::Jpeg { .. } | ExportFormat::Heic { .. } | ExportFormat::Png8 => {
+                            if let Some((banner_h, banner_rgba)) = banner {
+                                let combined = prepend_banner_rgba8(
+                                    &banner_rgba,
+                                    banner_h,
+                                    &rendered.srgb_rgba8,
+                                    rendered.linear.width,
+                                    rendered.linear.height,
+                                );
+                                export_rgba8_display(
+                                    &out_path,
+                                    rendered.linear.width,
+                                    rendered.linear.height + banner_h,
+                                    &combined,
+                                    format,
+                                    color_space,
+                                )
+                                .map_err(|e| e.to_string())
+                            } else {
+                                export_rgba8_display(
+                                    &out_path,
+                                    rendered.linear.width,
+                                    rendered.linear.height,
+                                    &rendered.srgb_rgba8,
+                                    format,
+                                    color_space,
+                                )
+                                .map_err(|e| e.to_string())
+                            }
+                        }
+                        ExportFormat::Png16 | ExportFormat::Tiff16 => {
+                            if let Some((banner_h, banner_rgba)) = banner {
+                                let combined = prepend_banner_linear(&banner_rgba, banner_h, &rendered.linear);
+                                export_image(&out_path, &combined, format, tonemap, eff_rolloff, color_space)
+                                    .map_err(|e| e.to_string())
+                            } else {
+                                export_image(&out_path, &rendered.linear, format, tonemap, eff_rolloff, color_space)
+                                    .map_err(|e| e.to_string())
+                            }
+                        }
+                    };
+                    let size_label = fs::metadata(&out_path).map(|m| format_file_size(m.len())).unwrap_or_default();
+                    let fname = out_path.file_name().and_then(|s| s.to_str()).unwrap_or("export").to_string();
+                    on_main_controller(move |ctrl| {
+                        let mut err_msg = None;
+                        {
+                            let mut st = ctrl.state.borrow_mut();
+                            match enc {
+                                Ok(()) => {
+                                    st.status_message = Some(if size_label.is_empty() {
+                                        format!("Exported {fname}")
+                                    } else {
+                                        format!("Exported {fname} ({size_label})")
+                                    });
+                                }
+                                Err(err) => {
+                                    st.status_message = Some(format!("Export failed: {err}"));
+                                    err_msg = Some(err);
+                                }
+                            }
+                        }
+                        ctrl.render_and_sync();
+                        if let Some(err) = err_msg {
+                            ctrl.show_error_alert("Export Failed", &err);
+                        }
+                    });
+                });
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.state.borrow_mut().status_message = Some(format!("Export failed: {msg}"));
+                self.sync_ui_only();
+                self.show_error_alert("Export Failed", &msg);
+            }
+        }
+    }
+
+    /// Prompts for a PNG path and writes either the optical cross-section ray diagram or PSF contact sheet.
+    fn prompt_and_save_diagram(&self, is_psf: bool) {
+        let info = {
+            let st = self.state.borrow();
+            st.session
+                .as_ref()
+                .and_then(|sess| sess.active_lens().map(|lens| (lens, sess.f_stop, sess.focus_distance_m)))
+        };
+        let Some((lens, f_stop, focus_m)) = info else {
+            return;
+        };
+
+        let panel = NSSavePanel::savePanel(self.mtm);
+        let default_name =
+            if is_psf { format!("{}-psf-gallery.png", lens.id) } else { format!("{}-ray-diagram.png", lens.id) };
+        panel.setTitle(Some(&NSString::from_str(if is_psf {
+            "Save 7-λ PSF Gallery"
+        } else {
+            "Save Optical Ray Diagram"
+        })));
+        panel.setNameFieldStringValue(&NSString::from_str(&default_name));
+        let png_type: &UTType = unsafe { UTTypePNG };
+        let png_arr = NSArray::from_slice(&[png_type]);
+        unsafe {
+            let _: () = msg_send![&*panel, setAllowedContentTypes: &*png_arr];
+        }
+
+        NSApplication::sharedApplication(self.mtm).activate();
+        if panel.runModal() != NSModalResponseOK {
+            return;
+        }
+        let Some(out_path) = panel.URL().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string())) else {
+            return;
+        };
+
+        {
+            let mut st = self.state.borrow_mut();
+            st.status_message = Some(if is_psf {
+                "Tracing 7-λ PSF gallery…".into()
+            } else {
+                "Rendering optical ray diagram…".into()
+            });
+        }
+        self.sync_ui_only();
+
+        thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let bytes = if is_psf {
+                    let stops: Vec<f64> = lens.aperture_stops.iter().take(4).map(|&s| f64::from(s)).collect();
+                    render_psf_gallery_png(&lens, f64::from(focus_m).max(0.5), &stops).map_err(|e| e.to_string())?
+                } else {
+                    render_ray_diagram_png(&lens, f64::from(f_stop), 1440, 720).map_err(|e| e.to_string())?
+                };
+                fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+                Ok(out_path.file_name().and_then(|s| s.to_str()).unwrap_or("diagram.png").to_string())
+            })();
+
+            on_main_controller(move |ctrl| {
+                let mut err_msg = None;
+                {
+                    let mut st = ctrl.state.borrow_mut();
+                    match result {
+                        Ok(fname) => st.status_message = Some(format!("Saved {fname}")),
+                        Err(err) => {
+                            st.status_message = Some(format!("Save failed: {err}"));
+                            err_msg = Some(err);
+                        }
+                    }
+                }
+                ctrl.sync_ui_only();
+                if let Some(err) = err_msg {
+                    ctrl.show_error_alert("Could Not Save Diagram", &err);
+                }
+            });
+        });
+    }
+
+    /// Prompts for a PNG path and writes a high-resolution 1600×1120 3D lens cutaway render.
+    fn prompt_and_save_3d_png(&self, camera: Lens3dCamera) {
+        let (lens, f_stop) = if let Some(viewer) = self.lens_viewer_3d.get() {
+            viewer.current_lens_and_f_stop()
+        } else {
+            let st = self.state.borrow();
+            let lens = st.session.as_ref().and_then(PhotoSession::active_lens).unwrap_or_else(zeiss_planar_50);
+            let f_stop = st.session.as_ref().map_or(1.4, |s| s.f_stop);
+            (lens, f_stop)
+        };
+
+        let panel = NSSavePanel::savePanel(self.mtm);
+        let default_name = format!("{}-3d.png", lens.id);
+        panel.setTitle(Some(ns_string!("Export 3D Lens Render")));
+        panel.setNameFieldStringValue(&NSString::from_str(&default_name));
+        let png_type: &UTType = unsafe { UTTypePNG };
+        let png_arr = NSArray::from_slice(&[png_type]);
+        unsafe {
+            let _: () = msg_send![&*panel, setAllowedContentTypes: &*png_arr];
+        }
+
+        NSApplication::sharedApplication(self.mtm).activate();
+        if panel.runModal() != NSModalResponseOK {
+            return;
+        }
+        let Some(out_path) = panel.URL().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string())) else {
+            return;
+        };
+
+        {
+            let mut st = self.state.borrow_mut();
+            st.status_message = Some("Rendering 3D lens PNG…".into());
+        }
+        self.sync_ui_only();
+
+        thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let bytes =
+                    render_lens_3d_png(&lens, f64::from(f_stop), 1600, 1120, camera).map_err(|e| e.to_string())?;
+                fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+                Ok(out_path.file_name().and_then(|s| s.to_str()).unwrap_or("lens-3d.png").to_string())
+            })();
+
+            on_main_controller(move |ctrl| {
+                let mut err_msg = None;
+                {
+                    let mut st = ctrl.state.borrow_mut();
+                    match result {
+                        Ok(fname) => st.status_message = Some(format!("Saved {fname}")),
+                        Err(err) => {
+                            st.status_message = Some(format!("Save failed: {err}"));
+                            err_msg = Some(err);
+                        }
+                    }
+                }
+                ctrl.sync_ui_only();
+                if let Some(err) = err_msg {
+                    ctrl.show_error_alert("Could Not Export 3D Render", &err);
+                }
+            });
+        });
+    }
+
+    /// Presents a native `NSOpenPanel` for `.erislens` / `.json` files (strictly zero RefCell borrows held!),
+    /// imports the prescription into the library, and activates it immediately on the current session.
+    pub fn prompt_import_lens(&self) {
+        let panel = NSOpenPanel::openPanel(self.mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(false);
+        panel.setTitle(Some(ns_string!("Import Lens Prescription (.erislens)")));
+        panel.setMessage(Some(ns_string!("Select an .erislens or .json optical lens prescription file.")));
+
+        let mut allowed_types = Vec::new();
+        if let Some(eris_ut) = UTType::typeWithFilenameExtension(ns_string!("erislens")) {
+            allowed_types.push(eris_ut);
+        }
+        let json_ut: &UTType = unsafe { UTTypeJSON };
+        let mut refs: Vec<&UTType> = allowed_types.iter().map(|t| &**t).collect();
+        refs.push(json_ut);
+        let arr = NSArray::from_slice(&refs);
+        unsafe {
+            let _: () = msg_send![&*panel, setAllowedContentTypes: &*arr];
+        }
+
+        NSApplication::sharedApplication(self.mtm).activate();
+        if panel.runModal() != NSModalResponseOK {
+            return;
+        }
+        let Some(path) = panel.URL().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string())) else {
+            return;
+        };
+
+        let result = {
+            let mut st = self.state.borrow_mut();
+            match st.engine.import_lens_file(&path) {
+                Ok(lens) => {
+                    if let Some(s) = st.session.as_mut() {
+                        s.select_lens_prescription(lens.clone());
+                        s.perspective_warp_override = None;
+                    }
+                    st.engine.config.default_lens_id = Some(lens.id.clone());
+                    let _ = st.engine.config.save();
+                    st.status_message = Some(format!("Imported '{}'", lens.full_name));
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        };
+
+        match result {
+            Ok(()) => {
+                self.render_and_sync();
+                self.sync_lens_editor_if_open();
+                self.sync_lens_3d_viewer_if_open();
+            }
+            Err(err) => {
+                self.show_error_alert("Could Not Import Lens", &err);
+            }
+        }
+    }
+
+    /// Presents a native `NSSavePanel` to export the active session's lens as `.erislens` JSON
+    /// (strictly zero RefCell borrows held!).
+    pub fn prompt_export_lens(&self) {
+        let maybe_lens = {
+            let st = self.state.borrow();
+            st.session.as_ref().and_then(|s| {
+                let mut lens = s.active_lens()?;
+                bake_session_perspective_into_lens(s, &mut lens);
+                Some(lens)
+            })
+        };
+        let Some(lens) = maybe_lens else {
+            self.show_error_alert(
+                "No Active Lens",
+                "Select a physical or lab lens before exporting an .erislens file.",
+            );
+            return;
+        };
+        self.prompt_export_lens_prescription(&lens);
+    }
+
+    /// Presents a native `NSSavePanel` to export an explicit [`LensPrescription`] as `.erislens` JSON.
+    pub fn prompt_export_lens_prescription(&self, lens: &LensPrescription) {
+        let mut to_export = lens.clone();
+        to_export.recompute_element_counts();
+
+        let panel = NSSavePanel::savePanel(self.mtm);
+        let default_name = format!("{}.erislens", make_lens_slug(&to_export.id));
+        panel.setTitle(Some(ns_string!("Export Lens Prescription (.erislens)")));
+        panel.setNameFieldStringValue(&NSString::from_str(&default_name));
+        panel.setAllowsOtherFileTypes(true);
+
+        if let Some(eris_ut) = UTType::typeWithFilenameExtension(ns_string!("erislens")) {
+            let json_ut: &UTType = unsafe { UTTypeJSON };
+            let arr = NSArray::from_slice(&[&*eris_ut, json_ut]);
+            unsafe {
+                let _: () = msg_send![&*panel, setAllowedContentTypes: &*arr];
+            }
+        }
+
+        NSApplication::sharedApplication(self.mtm).activate();
+        if panel.runModal() != NSModalResponseOK {
+            return;
+        }
+        let Some(mut out_path) = panel.URL().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string())) else {
+            return;
+        };
+        if out_path.extension().is_none() {
+            out_path.set_extension("erislens");
+        }
+
+        let res = {
+            let mut st = self.state.borrow_mut();
+            let r = st.engine.export_lens_file(&to_export, &out_path).map_err(|e| e.to_string());
+            if r.is_ok() {
+                let fname = out_path.file_name().and_then(|s| s.to_str()).unwrap_or("lens.erislens");
+                st.status_message = Some(format!("Exported {fname}"));
+            }
+            r
+        };
+
+        self.sync_ui_only();
+        if let Err(err) = res {
+            self.show_error_alert("Could Not Export Lens", &err);
+        }
+    }
+
+    fn show_error_alert(&self, title: &str, detail: &str) {
+        let alert = NSAlert::new(self.mtm);
+        alert.setAlertStyle(NSAlertStyle::Warning);
+        alert.setMessageText(&NSString::from_str(title));
+        alert.setInformativeText(&NSString::from_str(detail));
+        alert.addButtonWithTitle(ns_string!("OK"));
+        NSApplication::sharedApplication(self.mtm).activate();
+        alert.runModal();
+    }
+}
+
+fn bake_session_perspective_into_lens(sess: &PhotoSession, lens: &mut LensPrescription) {
+    if let Some(pw) = sess.perspective_warp_override.filter(|v| v.is_finite()) {
+        let clamped = pw.clamp(-1.0, 1.0);
+        if clamped < -0.02 {
+            lens.perspective_mode = PerspectiveMode::Telecentric;
+            lens.hypercentric_strength = clamped.abs();
+        } else if clamped > 0.02 {
+            lens.perspective_mode = PerspectiveMode::Hypercentric;
+            lens.hypercentric_strength = clamped;
+        } else {
+            lens.perspective_mode = PerspectiveMode::Entocentric;
+            lens.hypercentric_strength = 0.0;
+        }
+    }
+}
+
+fn build_ui_sync_snapshot(st: &AppState, sess: &PhotoSession) -> UiSyncSnapshot {
+    let active_lens = sess.active_lens();
+    let tier = st.engine.config.depth_model;
+    let res = st.engine.config.depth_resolution;
+    let reg = &st.engine.registry;
+    let advanced_mode = st.engine.config.advanced_mode;
+
+    let window_title = format_window_title(active_lens.as_ref(), sess.f_stop);
+    let window_subtitle = if let Some((comp, frac)) = st.download_progress {
+        format!("Downloading {}… {}%", comp.display_name(), (frac * 100.0).round() as u32)
+    } else if st.busy_depth {
+        st.status_message.clone().unwrap_or_else(|| format!("Estimating Depth Pro 2 {}…", tier_label(tier)))
+    } else {
+        let meta = &sess.full_photo.metadata;
+        let depth_tag = if sess.is_studio_sample {
+            "Studio Depth".to_string()
+        } else if sess.using_fallback_depth {
+            "Synthetic Depth".to_string()
+        } else {
+            format!("Depth Pro 2 {}", tier_label(tier))
+        };
+        format!("{} · {}×{} · {} · {depth_tag}", sess.display_name, meta.width, meta.height, sess.source_lens_badge())
+    };
+
+    let effective_view_mode = if st.space_bypass_held { ViewMode::Bypass } else { sess.view_mode };
+
+    let lens_default_warp = active_lens
+        .as_ref()
+        .map(|l| RenderParams::for_lens(l, sess.focus_distance_m, sess.f_stop, 50.0).perspective_warp)
+        .unwrap_or(0.0);
+    let perspective_warp = sess.perspective_warp_override.unwrap_or(lens_default_warp).clamp(-1.0, 1.0);
+    let perspective_mode = if perspective_warp < -0.02 {
+        PerspectiveMode::Telecentric
+    } else if perspective_warp > 0.02 {
+        PerspectiveMode::Hypercentric
+    } else {
+        PerspectiveMode::Entocentric
+    };
+
+    let custom_lenses: Vec<(String, String)> =
+        st.engine.custom_lenses().iter().map(|l| (l.id.clone(), l.full_name.clone())).collect();
+
+    let inspector = InspectorSyncState {
+        exif_badge: sess.source_lens_badge(),
+        selected_lens_id: sess.selected_lens_id.clone(),
+        active_lens,
+        f_stop: sess.f_stop,
+        distance_mapping: sess.distance_mapping,
+        focus_distance_m: sess.focus_distance_m,
+        focus_point_count: 1 + sess.extra_focus_points.len(),
+        character: sess.character,
+        show_lens_banner: sess.show_lens_banner,
+        depth_backend_name: sess.full_depth.backend_name.clone(),
+        selected_tier: tier,
+        selected_res: res,
+        tier_installed: [
+            reg.is_installed(ModelComponent::Depth(DepthModelVariant::Small)),
+            reg.is_installed(ModelComponent::Depth(DepthModelVariant::Base)),
+            reg.is_installed(ModelComponent::Depth(DepthModelVariant::Large)),
+            reg.is_installed(ModelComponent::Depth(DepthModelVariant::Huge)),
+        ],
+        fov_installed: reg.is_installed(ModelComponent::Fov),
+        busy_depth: st.busy_depth,
+        downloading: st.download_progress,
+        advanced_mode,
+        custom_lenses,
+        unconstrained_aperture: sess.unconstrained_aperture,
+        perspective_mode,
+        perspective_warp,
+    };
+
+    UiSyncSnapshot {
+        window_title,
+        window_subtitle,
+        effective_view_mode,
+        advanced_mode,
+        inspector,
+        hud: build_hud_state(st, sess),
+    }
+}
+
+fn build_hud_state(st: &AppState, sess: &PhotoSession) -> ViewportHudState {
+    let busy = st.busy_depth || st.download_progress.is_some();
+    let meta = &sess.full_photo.metadata;
+    let focus_points: Vec<[f32; 2]> = sess.all_focus_points().into_iter().map(|p| p.uv).collect();
+    let telemetry_text = if let Some((comp, frac)) = st.download_progress {
+        format!("Downloading {} {}%", comp.display_name(), (frac * 100.0).round() as u32)
+    } else if st.busy_depth {
+        st.status_message.clone().unwrap_or_else(|| "Depth Pro 2…".to_string())
+    } else if st.space_bypass_held {
+        "Original (Space)".to_string()
+    } else if let Some(msg) = st.status_message.as_ref() {
+        msg.clone()
+    } else {
+        let ms = st.last_timing.map(|t| t.total_ms).unwrap_or(0.0);
+        let mode_suffix = match sess.view_mode {
+            ViewMode::Rendered => "",
+            ViewMode::Bypass => " · Original",
+            ViewMode::DepthHeatmap => " · Depth",
+            ViewMode::SplitCompare { .. } => " · Split",
+        };
+        let focus_part = if focus_points.len() > 1 {
+            format!("{:.2} m ({} pts)", sess.focus_distance_m, focus_points.len())
+        } else {
+            format!("{:.2} m", sess.focus_distance_m)
+        };
+        format!("{ms:.1} ms · {focus_part} · {}×{}{mode_suffix}", meta.width, meta.height)
+    };
+
+    ViewportHudState {
+        img_w: sess.preview_image.width,
+        img_h: sess.preview_image.height,
+        banner_h: st.renderer.top_banner_height() as f32,
+        transform: st.transform,
+        focus_uv: sess.focus_uv,
+        focus_points,
+        advanced_mode: st.engine.config.advanced_mode,
+        view_mode: if st.space_bypass_held { ViewMode::Bypass } else { sess.view_mode },
+        effective_bypass: st.space_bypass_held || sess.selected_lens_id.is_none(),
+        telemetry_text,
+        telemetry_busy: busy,
+    }
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}

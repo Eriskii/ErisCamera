@@ -1,0 +1,24 @@
+[package]
+name = "eriscamera-image"
+description = "Linear-light HDR image decoding (RAW/DNG, HEIC, JPEG, PNG, TIFF), EXIF metadata, and color pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+half.workspace = true
+image.workspace = true
+kamadak-exif.workspace = true
+png.workspace = true
+rawler.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-foundation.workspace = true

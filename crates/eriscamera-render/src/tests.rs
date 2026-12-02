@@ -1,0 +1,1224 @@
+use std::path::PathBuf;
+
+use eriscamera_depth::{
+    DepthEstimator, DepthMap, DepthRequest, DistanceMapping, FocalSource, StudioSceneDepthEstimator,
+};
+use eriscamera_image::{
+    ColorSpace, ExportFormat, LinearRgbImage, ToneMapCurve, export_image, generate_studio_sample_photo,
+    srgb_to_linear_channel,
+};
+use eriscamera_optics::{
+    LensPsfAtlas, PerspectiveMode, PsfAtlasConfig, SpectralTarget, einstein_grav_50, generate_psf_atlas,
+    helios_44_2_58, hypercentric_35, leica_summilux_35, schwarzschild_quad_50, veselago_meta_50, zeiss_planar_50,
+};
+
+use crate::{BokehQuality, OpticalRenderer, RenderParams, ViewMode};
+
+fn scratch_dir() -> PathBuf {
+    let dir = PathBuf::from("/Users/eris/.gemini/antigravity-cli/brain/956b7f06-1ad9-45b9-8d19-2be9a159b3ee/scratch");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Saves a display-encoded RGBA8 buffer losslessly to an 8-bit sRGB PNG via `eriscamera-image`.
+fn save_rgba8_png(path: &std::path::Path, width: u32, height: u32, rgba8: &[u8]) {
+    let pixels: Vec<[f32; 3]> = rgba8
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| {
+            [
+                srgb_to_linear_channel(f32::from(px[0]) / 255.0),
+                srgb_to_linear_channel(f32::from(px[1]) / 255.0),
+                srgb_to_linear_channel(f32::from(px[2]) / 255.0),
+            ]
+        })
+        .collect();
+    let img = LinearRgbImage::from_pixels(width, height, pixels, ColorSpace::LinearSrgb);
+    export_image(path, &img, ExportFormat::Png8, ToneMapCurve::None, 0.0, ColorSpace::LinearSrgb)
+        .expect("export scratch PNG");
+}
+
+fn fast_atlas_config() -> PsfAtlasConfig {
+    PsfAtlasConfig {
+        kernel_size: 33,
+        num_fields: 8,
+        num_defocus: 11,
+        rays_per_wavelength: 2048,
+        spectral_target: SpectralTarget::LinearDisplayP3,
+    }
+}
+
+fn assert_finite_output(out: &crate::RenderedOutput, w: u32, h: u32) {
+    assert_eq!(out.linear.width, w);
+    assert_eq!(out.linear.height, h);
+    assert_eq!(out.linear.pixels.len(), (w as usize) * (h as usize));
+    assert_eq!(out.srgb_rgba8.len(), (w as usize) * (h as usize) * 4);
+    for (i, px) in out.linear.pixels.iter().enumerate() {
+        for (c, &v) in px.iter().enumerate() {
+            assert!(v.is_finite() && v >= 0.0, "invalid linear pixel[{i}][{c}] = {v}");
+        }
+    }
+    for (i, px) in out.srgb_rgba8.as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(px[3], 255, "alpha must be 255 at pixel {i}");
+    }
+}
+
+/// Computes horizontal + vertical gradient energy (Laplacian / Sobel sharpness proxy) inside a box.
+fn region_sharpness(img: &LinearRgbImage, u0: f32, v0: f32, u1: f32, v1: f32) -> f64 {
+    let x0 = ((u0 * img.width as f32) as u32).clamp(1, img.width.saturating_sub(2));
+    let x1 = ((u1 * img.width as f32) as u32).clamp(x0 + 1, img.width.saturating_sub(1));
+    let y0 = ((v0 * img.height as f32) as u32).clamp(1, img.height.saturating_sub(2));
+    let y1 = ((v1 * img.height as f32) as u32).clamp(y0 + 1, img.height.saturating_sub(1));
+
+    let luma = |x: u32, y: u32| -> f64 {
+        let p = img.get(x, y);
+        0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])
+    };
+
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let gx = luma(x + 1, y) - luma(x - 1, y);
+            let gy = luma(x, y + 1) - luma(x, y - 1);
+            sum += gx * gx + gy * gy;
+            count += 1;
+        }
+    }
+    sum / count.max(1) as f64
+}
+
+/// Counts pixels above `luma_thresh` inside a normalized ROI (measures luminous bokeh disc footprint).
+fn bright_footprint_count(img: &LinearRgbImage, u0: f32, v0: f32, u1: f32, v1: f32, luma_thresh: f32) -> usize {
+    let x0 = ((u0 * img.width as f32) as u32).min(img.width.saturating_sub(1));
+    let x1 = ((u1 * img.width as f32) as u32).min(img.width);
+    let y0 = ((v0 * img.height as f32) as u32).min(img.height.saturating_sub(1));
+    let y1 = ((v1 * img.height as f32) as u32).min(img.height);
+
+    let mut count = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = img.get(x, y);
+            let y_lum = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+            if y_lum >= luma_thresh {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Computes local luminance-weighted `(sigma_tangent, sigma_radial, total_flux)` around `(cx, cy)`.
+fn measure_bokeh_blob_axes(img: &LinearRgbImage, cx: f32, cy: f32, half_box: i32) -> (f64, f64, f64) {
+    let img_cx = img.width as f64 * 0.5;
+    let img_cy = img.height as f64 * 0.5;
+    let vx = f64::from(cx) - img_cx;
+    let vy = f64::from(cy) - img_cy;
+    let vlen = vx.hypot(vy);
+    let (rx, ry, tx, ty) = if vlen > 1e-3 {
+        let rx = vx / vlen;
+        let ry = vy / vlen;
+        (rx, ry, -ry, rx)
+    } else {
+        (0.0, 1.0, 1.0, 0.0)
+    };
+
+    let x0 = (cx.round() as i32 - half_box).max(0) as u32;
+    let x1 = (cx.round() as i32 + half_box).min(img.width as i32 - 1) as u32;
+    let y0 = (cy.round() as i32 - half_box).max(0) as u32;
+    let y1 = (cy.round() as i32 + half_box).min(img.height as i32 - 1) as u32;
+
+    let mut sum_w = 0.0_f64;
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let p = img.get(x, y);
+            let l = 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]);
+            // Subtract minimal ambient floor so only the bokeh disc contributes to second moments.
+            let w = (l - 0.005).max(0.0);
+            sum_w += w;
+            sum_x += w * (x as f64 + 0.5);
+            sum_y += w * (y as f64 + 0.5);
+        }
+    }
+    if sum_w <= 1e-9 {
+        return (0.0, 0.0, 0.0);
+    }
+    let mx = sum_x / sum_w;
+    let my = sum_y / sum_w;
+
+    let mut var_t = 0.0_f64;
+    let mut var_r = 0.0_f64;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let p = img.get(x, y);
+            let l = 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]);
+            let w = (l - 0.005).max(0.0);
+            let dx = (x as f64 + 0.5) - mx;
+            let dy = (y as f64 + 0.5) - my;
+            let dt = dx * tx + dy * ty;
+            let dr = dx * rx + dy * ry;
+            var_t += w * dt * dt;
+            var_r += w * dr * dr;
+        }
+    }
+
+    ((var_t / sum_w).sqrt(), (var_r / sum_w).sqrt(), sum_w)
+}
+
+#[test]
+fn headless_metal_pipeline_bokeh_focus_rack_and_view_modes() {
+    let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
+    let info = renderer.adapter_info();
+    eprintln!("wgpu adapter: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
+
+    let (w, h) = (640u32, 426u32);
+    let photo = generate_studio_sample_photo(w, h);
+    let mut depth_est = StudioSceneDepthEstimator::new();
+    let depth = depth_est.estimate(&photo.image, &DepthRequest::default()).expect("estimate studio depth");
+
+    let planar = zeiss_planar_50();
+    let helios = helios_44_2_58();
+    let cfg = fast_atlas_config();
+    let atlas_planar_055: LensPsfAtlas = generate_psf_atlas(&planar, 1.4, 0.55, &cfg);
+    let atlas_planar_125: LensPsfAtlas = generate_psf_atlas(&planar, 1.4, 1.25, &cfg);
+    let atlas_helios_055: LensPsfAtlas = generate_psf_atlas(&helios, 2.0, 0.55, &cfg);
+
+    renderer.upload_photo(1, &photo.image, &depth).expect("upload studio photo");
+    // Uploading same ID again should hit the cache seamlessly.
+    renderer.upload_photo(1, &photo.image, &depth).expect("cached photo upload");
+    assert_eq!(renderer.photo_dimensions(), Some((w, h)));
+
+    // 1. Bypass baseline.
+    renderer.upload_psf_atlas(&atlas_planar_055).expect("upload planar 0.55m atlas");
+    let mut bypass_params = RenderParams::for_lens(&planar, 0.55, 1.4, 50.0);
+    bypass_params.view_mode = ViewMode::Bypass;
+    bypass_params.output_color_space = ColorSpace::LinearSrgb;
+    let out_bypass = renderer.render_readback(&bypass_params).expect("render bypass");
+    assert_finite_output(&out_bypass, w, h);
+
+    // 2. Zeiss Planar 50mm f/1.4 focused on foreground cup (0.55m) -> huge glowing background bokeh!
+    let mut planar_055_params = RenderParams::for_lens(&planar, 0.55, 1.4, 50.0);
+    planar_055_params.output_color_space = ColorSpace::LinearSrgb;
+    planar_055_params.character.bokeh_quality = BokehQuality::Export;
+    let out_planar_055 = renderer.render_readback(&planar_055_params).expect("render planar 0.55m");
+    assert_finite_output(&out_planar_055, w, h);
+    eprintln!(
+        "Zeiss Planar 50mm f/1.4 (640x426, Export, 0.55m): total={:.2}ms, bokeh={:.2}ms",
+        out_planar_055.timing.total_ms, out_planar_055.timing.bokeh_ms
+    );
+
+    // Also measure interactive timing.
+    let mut interactive_params = planar_055_params.clone();
+    interactive_params.character.bokeh_quality = BokehQuality::Interactive;
+    let out_interactive = renderer.render_readback(&interactive_params).expect("render interactive");
+    assert_finite_output(&out_interactive, w, h);
+    eprintln!(
+        "Zeiss Planar 50mm f/1.4 (640x426, Interactive, 0.55m): total={:.2}ms, bokeh={:.2}ms",
+        out_interactive.timing.total_ms, out_interactive.timing.bokeh_ms
+    );
+
+    // Verify zero-readback `render_to_texture` path works cleanly.
+    let tex_timing = renderer.render_to_texture(&interactive_params).expect("render_to_texture");
+    assert_eq!((tex_timing.width, tex_timing.height), (w, h));
+    assert!(renderer.display_texture_view().is_some());
+
+    // Assert upper background bokeh point lights (`v = 0.0..0.27`, above vase/card) spread into
+    // significantly larger luminous discs than Bypass!
+    let bg_footprint_bypass = bright_footprint_count(&out_bypass.linear, 0.0, 0.0, 1.0, 0.27, 0.12);
+    let bg_footprint_bokeh = bright_footprint_count(&out_planar_055.linear, 0.0, 0.0, 1.0, 0.27, 0.12);
+    eprintln!(
+        "BG luminous footprint (v<0.27, >0.12 lin): bypass={bg_footprint_bypass} px vs planar_055={bg_footprint_bokeh} px"
+    );
+    assert!(
+        bg_footprint_bokeh > bg_footprint_bypass * 2,
+        "expected background bokeh footprint ({bg_footprint_bokeh}) > 2x bypass ({bg_footprint_bypass})"
+    );
+
+    // 3. Zeiss Planar 50mm f/1.4 focused on midground vase & resolution card (1.25m).
+    renderer.upload_psf_atlas(&atlas_planar_125).expect("upload planar 1.25m atlas");
+    let mut planar_125_params = RenderParams::for_lens(&planar, 1.25, 1.4, 50.0);
+    planar_125_params.output_color_space = ColorSpace::LinearSrgb;
+    planar_125_params.character.bokeh_quality = BokehQuality::Export;
+    let out_planar_125 = renderer.render_readback(&planar_125_params).expect("render planar 1.25m");
+    assert_finite_output(&out_planar_125, w, h);
+
+    // 4. Focus racking test: focus 0.55m (foreground cup) vs focus 4.5m (background lights).
+    let mut planar_450_params = RenderParams::for_lens(&planar, 4.50, 1.4, 50.0);
+    planar_450_params.output_color_space = ColorSpace::LinearSrgb;
+    let out_planar_450 = renderer.render_readback(&planar_450_params).expect("render planar 4.5m");
+    assert_finite_output(&out_planar_450, w, h);
+
+    // Foreground cup sharpness ROI (`u = 0.15..0.32, v = 0.70..0.94`).
+    let fg_sharp_at_055 = region_sharpness(&out_planar_055.linear, 0.15, 0.70, 0.32, 0.94);
+    let fg_sharp_at_450 = region_sharpness(&out_planar_450.linear, 0.15, 0.70, 0.32, 0.94);
+    // Background lights sharpness ROI (`u = 0.58..0.95, v = 0.06..0.36`).
+    let bg_sharp_at_055 = region_sharpness(&out_planar_055.linear, 0.58, 0.06, 0.95, 0.36);
+    let bg_sharp_at_450 = region_sharpness(&out_planar_450.linear, 0.58, 0.06, 0.95, 0.36);
+
+    eprintln!(
+        "Focus rack sharpness: FG cup (0.55m={fg_sharp_at_055:.4} vs 4.5m={fg_sharp_at_450:.4}), BG lights (0.55m={bg_sharp_at_055:.4} vs 4.5m={bg_sharp_at_450:.4})"
+    );
+    assert!(
+        fg_sharp_at_055 > fg_sharp_at_450 * 2.0,
+        "foreground cup should be much sharper at 0.55m ({fg_sharp_at_055:.4}) than 4.5m ({fg_sharp_at_450:.4})"
+    );
+    assert!(
+        bg_sharp_at_450 > bg_sharp_at_055 * 2.0,
+        "background lights should be much sharper at 4.5m ({bg_sharp_at_450:.4}) than 0.55m ({bg_sharp_at_055:.4})"
+    );
+
+    // 5. EquivMag vs RealDist comparison when source_focal_35mm (24mm) != emulated_focal_mm (50mm).
+    let mut eq_params = RenderParams::for_lens(&planar, 1.25, 1.4, 24.0);
+    eq_params.distance_mapping = DistanceMapping::EquivMag;
+    eq_params.output_color_space = ColorSpace::LinearSrgb;
+    let out_equiv = renderer.render_readback(&eq_params).expect("render EquivMag");
+
+    let mut real_params = eq_params.clone();
+    real_params.distance_mapping = DistanceMapping::RealDist;
+    let out_real = renderer.render_readback(&real_params).expect("render RealDist");
+
+    // With source=24mm < emulated=50mm, EquivMag scales scene depths up by 50/24 (~2.08x),
+    // reducing diopter defocus & bokeh blur compared to RealDist.
+    let bg_sharp_equiv = region_sharpness(&out_equiv.linear, 0.58, 0.06, 0.95, 0.36);
+    let bg_sharp_real = region_sharpness(&out_real.linear, 0.58, 0.06, 0.95, 0.36);
+    eprintln!(
+        "DistanceMapping (24mm -> 50mm): BG sharpness EquivMag={bg_sharp_equiv:.4} vs RealDist={bg_sharp_real:.4}"
+    );
+    assert!(
+        bg_sharp_equiv > bg_sharp_real * 1.4,
+        "EquivMag ({bg_sharp_equiv:.4}) should produce less blur (higher residual sharpness) than RealDist ({bg_sharp_real:.4}) when emulated > source focal"
+    );
+
+    // 6. Helios 44-2 58mm f/2.0 render for iconic Biotar cat's-eye swirl & vintage veiling glare.
+    renderer.upload_psf_atlas(&atlas_helios_055).expect("upload helios atlas");
+    // Re-uploading the same atlas must hit the cache.
+    renderer.upload_psf_atlas(&atlas_helios_055).expect("cached helios upload");
+    let mut helios_params = RenderParams::for_lens(&helios, 0.55, 2.0, 50.0);
+    helios_params.output_color_space = ColorSpace::LinearSrgb;
+    helios_params.character.bokeh_quality = BokehQuality::Export;
+    let out_helios_055 = renderer.render_readback(&helios_params).expect("render helios 0.55m");
+    assert_finite_output(&out_helios_055, w, h);
+
+    // 7. DepthHeatmap view mode (Turbo + signal-orange #E55A2B focus contour band).
+    let mut heat_params = planar_125_params.clone();
+    heat_params.view_mode = ViewMode::DepthHeatmap;
+    let out_heatmap = renderer.render_readback(&heat_params).expect("render depth heatmap");
+    assert_finite_output(&out_heatmap, w, h);
+    // Verify orange focus-contour pixels exist on the midground focus resolution card (`u = 0.72, v = 0.54`).
+    let mid_idx = ((h * 54 / 100) * w + (w * 72 / 100)) as usize * 4;
+    let (mr, mg, mb) =
+        (out_heatmap.srgb_rgba8[mid_idx], out_heatmap.srgb_rgba8[mid_idx + 1], out_heatmap.srgb_rgba8[mid_idx + 2]);
+    assert!(
+        mr > 180 && mr > mg + 40 && mr > mb + 80,
+        "expected orange focus contour on midground, got RGB=({mr},{mg},{mb})"
+    );
+
+    // 8. SplitCompare view mode (left = Bypass, right = Rendered, hairline at split_x).
+    renderer.upload_psf_atlas(&atlas_planar_055).expect("re-select planar 0.55m atlas");
+    let mut split_params = planar_055_params.clone();
+    split_params.view_mode = ViewMode::SplitCompare { split_x: 0.5 };
+    let out_split = renderer.render_readback(&split_params).expect("render split compare");
+    assert_finite_output(&out_split, w, h);
+
+    // Verify left quarter matches Bypass and right quarter matches Rendered.
+    let sample_diff = |a: &LinearRgbImage, b: &LinearRgbImage, x: u32, y: u32| -> f32 {
+        let pa = a.get(x, y);
+        let pb = b.get(x, y);
+        (pa[0] - pb[0]).abs() + (pa[1] - pb[1]).abs() + (pa[2] - pb[2]).abs()
+    };
+    assert!(sample_diff(&out_split.linear, &out_bypass.linear, w / 4, h / 4) < 1e-3);
+    assert!(sample_diff(&out_split.linear, &out_planar_055.linear, 3 * w / 4, h / 4) < 1e-3);
+
+    // 9. Save scratch PNGs for direct visual verification!
+    let scratch = scratch_dir();
+    save_rgba8_png(&scratch.join("studio_planar50_f14_focus055.png"), w, h, &out_planar_055.srgb_rgba8);
+    save_rgba8_png(&scratch.join("studio_planar50_f14_focus125.png"), w, h, &out_planar_125.srgb_rgba8);
+    save_rgba8_png(&scratch.join("studio_helios58_f20_focus055.png"), w, h, &out_helios_055.srgb_rgba8);
+    save_rgba8_png(&scratch.join("studio_depth_heatmap_focus125.png"), w, h, &out_heatmap.srgb_rgba8);
+    save_rgba8_png(&scratch.join("studio_split_compare.png"), w, h, &out_split.srgb_rgba8);
+}
+
+#[test]
+fn corner_psf_exhibits_tangential_cats_eye_swirl_and_vignetting() {
+    let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
+    let (w, h) = (640u32, 426u32);
+
+    // Build a dark synthetic starfield with crisp HDR white point lights across center & corners
+    // at 6.0m depth, focused at 0.90m through Helios 44-2 58mm f/2.0!
+    let mut img = LinearRgbImage::zeros(w, h, ColorSpace::LinearSrgb);
+    let points: &[(f32, f32)] = &[
+        (0.50, 0.50), // Exact optical center (round disc)
+        (0.12, 0.14), // Top-left corner (tangential lemon along +45 deg)
+        (0.50, 0.12), // Top-center edge (horizontal lemon)
+        (0.88, 0.14), // Top-right corner (tangential lemon along -45 deg)
+        (0.10, 0.50), // Mid-left edge (vertical lemon)
+        (0.90, 0.50), // Mid-right edge (vertical lemon)
+        (0.12, 0.86), // Bottom-left corner
+        (0.50, 0.88), // Bottom-center edge
+        (0.88, 0.86), // Bottom-right corner
+        (0.30, 0.30), // Mid-field upper-left
+        (0.70, 0.30), // Mid-field upper-right
+        (0.30, 0.70), // Mid-field lower-left
+        (0.70, 0.70), // Mid-field lower-right
+    ];
+
+    for &(pu, pv) in points {
+        let cx = pu * w as f32;
+        let cy = pv * h as f32;
+        for dy in -4..=4 {
+            for dx in -4..=4 {
+                let x = (cx.round() as i32 + dx).clamp(0, w as i32 - 1) as u32;
+                let y = (cy.round() as i32 + dy).clamp(0, h as i32 - 1) as u32;
+                let d2 = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)) / 3.2;
+                let intensity = 22.0 * (-d2).exp();
+                let cur = img.get(x, y);
+                img.set(x, y, [cur[0] + intensity, cur[1] + intensity, cur[2] + intensity]);
+            }
+        }
+    }
+
+    let depth = DepthMap::from_meters(w, h, vec![6.0_f32; (w * h) as usize], 750.0, FocalSource::Exif, "Flat6m", 0.0);
+    let helios = helios_44_2_58();
+    let atlas = generate_psf_atlas(&helios, 2.0, 0.90, &fast_atlas_config());
+
+    renderer.upload_photo(42, &img, &depth).expect("upload starfield");
+    renderer.upload_psf_atlas(&atlas).expect("upload helios atlas");
+
+    let mut params = RenderParams::for_lens(&helios, 0.90, 2.0, 58.0);
+    params.output_color_space = ColorSpace::LinearSrgb;
+    params.character.bokeh_quality = BokehQuality::Export;
+    params.character.distortion_strength = 0.0; // Isolate pure PSF shape at exact known pixel coordinates
+    params.character.grain_strength = 0.0;
+    params.character.veiling_glare_strength = 0.0;
+
+    let out = renderer.render_readback(&params).expect("render helios starfield");
+    assert_finite_output(&out, w, h);
+
+    // Measure center bokeh ball vs top-right corner bokeh ball.
+    let (center_sig_t, center_sig_r, center_flux) =
+        measure_bokeh_blob_axes(&out.linear, 0.50 * w as f32, 0.50 * h as f32, 34);
+    let (corner_sig_t, corner_sig_r, corner_flux) =
+        measure_bokeh_blob_axes(&out.linear, 0.88 * w as f32, 0.14 * h as f32, 34);
+
+    let center_ratio = center_sig_t / center_sig_r.max(1e-6);
+    let corner_ratio = corner_sig_t / corner_sig_r.max(1e-6);
+    eprintln!(
+        "Helios 44-2 PSF axes: center (sig_t={center_sig_t:.2}, sig_r={center_sig_r:.2}, ratio={center_ratio:.3}, flux={center_flux:.1}); corner (sig_t={corner_sig_t:.2}, sig_r={corner_sig_r:.2}, ratio={corner_ratio:.3}, flux={corner_flux:.1})"
+    );
+
+    // Center must be nearly circular (ratio ~ 1.0).
+    assert!(
+        (0.88..=1.12).contains(&center_ratio),
+        "center bokeh should be circular, got tangent/radial ratio {center_ratio:.3}"
+    );
+    // Corner cat's-eye MUST be pinched radially so tangential spread significantly exceeds radial spread!
+    assert!(
+        corner_ratio > 1.25,
+        "corner cat's-eye must be wider tangentially than radially (swirl!), got ratio {corner_ratio:.3}"
+    );
+    // Corner mechanical + optical vignetting must measurably attenuate total bokeh flux compared to center!
+    // At default `vignetting_strength = 0.55` and close-focus corner transmittance (~0.60), expected ratio is ~0.78.
+    assert!(
+        corner_flux < center_flux * 0.83,
+        "corner bokeh total flux ({corner_flux:.1}) should be vignetted well below center ({center_flux:.1})"
+    );
+
+    save_rgba8_png(&scratch_dir().join("point_lights_helios58_swirl.png"), w, h, &out.srgb_rgba8);
+}
+
+#[test]
+fn params_defaults_serde_validation_tonemaps_aperture_and_resize() {
+    // 1. Default values & JSON round-trip.
+    let defaults = crate::OpticalCharacterParams::default();
+    assert!((defaults.vignetting_strength - 0.55).abs() < 1e-6);
+    assert!((defaults.distortion_strength - 0.35).abs() < 1e-6);
+    assert!((defaults.veiling_glare_strength - 0.25).abs() < 1e-6);
+    assert!((defaults.highlight_rolloff - 0.75).abs() < 1e-6);
+    assert_eq!(defaults.tonemap_curve, ToneMapCurve::Natural);
+    assert!((defaults.grain_strength - 0.0).abs() < 1e-6);
+    assert!((defaults.grain_size - 1.2).abs() < 1e-6);
+    assert!((defaults.micro_contrast_strength - 0.15).abs() < 1e-6);
+    assert!((defaults.exposure_ev - 0.0).abs() < 1e-6);
+    assert_eq!(defaults.bokeh_quality, BokehQuality::Interactive);
+
+    fn assert_serde<T: serde::Serialize + for<'de> serde::Deserialize<'de>>() {}
+    assert_serde::<BokehQuality>();
+    assert_serde::<ViewMode>();
+    assert_serde::<crate::OpticalCharacterParams>();
+    assert_serde::<RenderParams>();
+    assert_serde::<crate::RenderTiming>();
+    assert_serde::<crate::ViewportTransform>();
+
+    let params = RenderParams::default();
+    assert_eq!(params.output_color_space, ColorSpace::LinearDisplayP3);
+    assert_eq!(params.seed, 1337);
+    assert_eq!(params.clone(), params);
+
+    let vt = crate::ViewportTransform::default();
+    assert_eq!(vt, crate::ViewportTransform { zoom: 1.0, pan_x: 0.0, pan_y: 0.0 });
+
+    // 2. Headless GPU validation: invalid input, bypass_lens, tonemap curves, color spaces, f-stop, & resize.
+    let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
+    let empty_img = LinearRgbImage::zeros(0, 0, ColorSpace::LinearSrgb);
+    let empty_depth = DepthMap::from_meters(0, 0, Vec::new(), 1.0, FocalSource::FallbackDefault, "Empty", 0.0);
+    assert!(matches!(renderer.upload_photo(1, &empty_img, &empty_depth), Err(crate::RenderError::InvalidInput(_))));
+
+    let (w, h) = (320u32, 214u32);
+    let photo = generate_studio_sample_photo(w, h);
+    let mut depth_est = StudioSceneDepthEstimator::new();
+    let depth = depth_est.estimate(&photo.image, &DepthRequest::default()).expect("depth");
+    renderer.upload_photo(10, &photo.image, &depth).expect("upload 320x214");
+
+    // Verify `bypass_lens = true` works cleanly even before uploading a custom PSF atlas.
+    let bp = RenderParams { bypass_lens: true, ..RenderParams::default() };
+    let out_bp = renderer.render_readback(&bp).expect("bypass render");
+    assert_finite_output(&out_bp, w, h);
+    assert_eq!(out_bp.linear.color_space, ColorSpace::LinearDisplayP3);
+
+    // Verify all 4 ToneMapCurve modes + both working color spaces produce finite output.
+    let planar = zeiss_planar_50();
+    let cfg = PsfAtlasConfig {
+        kernel_size: 25,
+        num_fields: 6,
+        num_defocus: 7,
+        rays_per_wavelength: 1024,
+        spectral_target: SpectralTarget::LinearDisplayP3,
+    };
+    let atlas_f14 = generate_psf_atlas(&planar, 1.4, 0.55, &cfg);
+    let atlas_f40 = generate_psf_atlas(&planar, 4.0, 0.55, &cfg);
+    renderer.upload_psf_atlas(&atlas_f14).expect("upload f/1.4 atlas");
+
+    for curve in
+        [ToneMapCurve::Natural, ToneMapCurve::None, ToneMapCurve::AgX, ToneMapCurve::FilmicAces, ToneMapCurve::Reinhard]
+    {
+        for cs in [ColorSpace::LinearDisplayP3, ColorSpace::LinearSrgb] {
+            let mut p = RenderParams::for_lens(&planar, 0.55, 1.4, 50.0);
+            p.character.tonemap_curve = curve;
+            p.output_color_space = cs;
+            let out = renderer.render_readback(&p).expect("render curve/cs");
+            assert_finite_output(&out, w, h);
+            assert_eq!(out.linear.color_space, cs);
+        }
+    }
+
+    // Verify stopping down from f/1.4 to f/4.0 reduces background blur (higher background sharpness).
+    let mut p14 = RenderParams::for_lens(&planar, 0.55, 1.4, 50.0);
+    p14.output_color_space = ColorSpace::LinearSrgb;
+    let out_f14 = renderer.render_readback(&p14).expect("render f/1.4");
+
+    renderer.upload_psf_atlas(&atlas_f40).expect("upload f/4.0 atlas");
+    let mut p40 = RenderParams::for_lens(&planar, 0.55, 4.0, 50.0);
+    p40.output_color_space = ColorSpace::LinearSrgb;
+    let out_f40 = renderer.render_readback(&p40).expect("render f/4.0");
+
+    let sharp_f14 = region_sharpness(&out_f14.linear, 0.58, 0.06, 0.95, 0.36);
+    let sharp_f40 = region_sharpness(&out_f40.linear, 0.58, 0.06, 0.95, 0.36);
+    eprintln!("Aperture stop-down BG sharpness: f/1.4={sharp_f14:.5} vs f/4.0={sharp_f40:.5}");
+    assert!(
+        sharp_f40 > sharp_f14 * 2.0,
+        "f/4.0 ({sharp_f40:.5}) should have smaller bokeh blur than f/1.4 ({sharp_f14:.5})"
+    );
+
+    // Verify dynamic target reallocation when uploading a photo with new dimensions (160x120).
+    let small = generate_studio_sample_photo(160, 120);
+    let small_depth = depth_est.estimate(&small.image, &DepthRequest::default()).expect("small depth");
+    renderer.upload_photo(11, &small.image, &small_depth).expect("upload 160x120");
+    assert_eq!(renderer.photo_dimensions(), Some((160, 120)));
+    let out_small = renderer.render_readback(&p40).expect("render 160x120");
+    assert_finite_output(&out_small, 160, 120);
+}
+
+#[test]
+fn daylight_color_fidelity_and_infocus_sharpness() {
+    let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
+    let (w, h) = (512u32, 342u32);
+
+    // Bright daylight scene in LinearDisplayP3:
+    // - Upper half (v < 0.45, depth = 8.0m): out-of-focus sunlit white walls ([0.92, 0.94, 0.96]
+    //   and [1.0, 1.0, 1.0]) + background resolution bars for verifying active bokeh defocus.
+    // - Lower half (v >= 0.45, depth = 1.5m = exact focus plane): in-focus sunlit white wall
+    //   ([0.92, 0.94, 0.96]), crisp high-contrast 3px resolution bars, and pure white ([1.0, 1.0, 1.0]).
+    let mut img = LinearRgbImage::zeros(w, h, ColorSpace::LinearDisplayP3);
+    let mut depth_m = vec![1.5_f32; (w * h) as usize];
+
+    for y in 0..h {
+        let v = (y as f32 + 0.5) / h as f32;
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let idx = (y * w + x) as usize;
+            if v < 0.45 {
+                depth_m[idx] = 8.0;
+                let rgb = if u < 0.45 {
+                    [0.92, 0.94, 0.96]
+                } else if u < 0.70 {
+                    [1.0, 1.0, 1.0]
+                } else if (x / 4) % 2 == 0 {
+                    [0.92, 0.94, 0.96]
+                } else {
+                    [0.10, 0.12, 0.14]
+                };
+                img.set(x, y, rgb);
+            } else {
+                depth_m[idx] = 1.5;
+                let rgb = if (0.50..0.85).contains(&v) && (0.22..0.44).contains(&u) {
+                    [0.92, 0.94, 0.96]
+                } else if (0.50..0.85).contains(&v) && (0.44..0.62).contains(&u) {
+                    let bright = if v < 0.68 { (x / 3) % 2 == 0 } else { (y / 3) % 2 == 0 };
+                    if bright { [0.92, 0.94, 0.96] } else { [0.06, 0.06, 0.07] }
+                } else if (0.50..0.85).contains(&v) && (0.62..0.82).contains(&u) {
+                    [1.0, 1.0, 1.0]
+                } else {
+                    [0.45, 0.45, 0.45]
+                };
+                img.set(x, y, rgb);
+            }
+        }
+    }
+
+    let depth = DepthMap::from_meters(w, h, depth_m, 700.0, FocalSource::Exif, "DaylightWall", 0.0);
+    let planar = zeiss_planar_50();
+    let helios = helios_44_2_58();
+    let cfg = fast_atlas_config();
+    let atlas_planar = generate_psf_atlas(&planar, 1.4, 1.5, &cfg);
+    let atlas_helios = generate_psf_atlas(&helios, 2.0, 1.5, &cfg);
+
+    renderer.upload_photo(77, &img, &depth).expect("upload daylight scene");
+    renderer.upload_psf_atlas(&atlas_planar).expect("upload planar atlas");
+
+    // 1. Bypass baseline.
+    let mut bypass_params = RenderParams::for_lens(&planar, 1.5, 1.4, 50.0);
+    bypass_params.view_mode = ViewMode::Bypass;
+    let out_bypass = renderer.render_readback(&bypass_params).expect("render daylight bypass");
+    assert_finite_output(&out_bypass, w, h);
+
+    // 2. Default Zeiss Planar 50mm f/1.4 (with default distortion = 0.35 -> Catmull-Rom bicubic).
+    let planar_params = RenderParams::for_lens(&planar, 1.5, 1.4, 50.0);
+    let out_planar = renderer.render_readback(&planar_params).expect("render daylight planar");
+    assert_finite_output(&out_planar, w, h);
+
+    // 3. Exact zero-distortion fast path (`textureLoad` direct copy for in-focus pixels).
+    let mut planar_nodist_params = planar_params.clone();
+    planar_nodist_params.character.distortion_strength = 0.0;
+    let out_nodist = renderer.render_readback(&planar_nodist_params).expect("render daylight nodist");
+    assert_finite_output(&out_nodist, w, h);
+
+    // Helper checking linear + display highlight neutrality and absence of glare blowout.
+    let assert_clean_highlight = |out: &crate::RenderedOutput, u: f32, v: f32, label: &str| {
+        let x = ((u * w as f32) as u32).min(w - 1);
+        let y = ((v * h as f32) as u32).min(h - 1);
+        let lin = out.linear.get(x, y);
+        let lin_delta = (lin[0] - lin[1]).abs().max((lin[1] - lin[2]).abs()).max((lin[0] - lin[2]).abs());
+        let lin_max = lin[0].max(lin[1]).max(lin[2]);
+        let lin_min = lin[0].min(lin[1]).min(lin[2]);
+        assert!(lin_delta < 0.06, "{label}: linear channel tint too high ({lin_delta:.4}), rgb={lin:?}");
+        assert!(lin_max < 1.10 && lin_min > 0.78, "{label}: linear highlight blown out or dimmed, rgb={lin:?}");
+
+        let idx = ((y * w + x) as usize) * 4;
+        let dr = f32::from(out.srgb_rgba8[idx]) / 255.0;
+        let dg = f32::from(out.srgb_rgba8[idx + 1]) / 255.0;
+        let db = f32::from(out.srgb_rgba8[idx + 2]) / 255.0;
+        let disp_delta = (dr - dg).abs().max((dg - db).abs()).max((dr - db).abs());
+        assert!(
+            disp_delta < 0.06,
+            "{label}: display RGBA8 channel tint too high ({disp_delta:.4}), rgba=({},{},{})",
+            out.srgb_rgba8[idx],
+            out.srgb_rgba8[idx + 1],
+            out.srgb_rgba8[idx + 2]
+        );
+    };
+
+    // Verify sunlit white wall [0.92, 0.94, 0.96] and pure white [1.0, 1.0, 1.0] stay neutral
+    // with zero glare blowout both in-focus and in the out-of-focus background!
+    assert_clean_highlight(&out_planar, 0.33, 0.67, "Planar in-focus sunlit wall");
+    assert_clean_highlight(&out_planar, 0.70, 0.67, "Planar in-focus pure white");
+    assert_clean_highlight(&out_planar, 0.25, 0.22, "Planar defocused sunlit wall");
+    assert_clean_highlight(&out_planar, 0.56, 0.22, "Planar defocused pure white");
+
+    // Verify in-focus foreground resolution bars stay razor-sharp under BOTH Catmull-Rom distortion
+    // and zero-distortion exact `textureLoad`, while background bars visibly defocus!
+    let fg_sharp_bypass = region_sharpness(&out_bypass.linear, 0.46, 0.53, 0.60, 0.82);
+    let fg_sharp_planar = region_sharpness(&out_planar.linear, 0.46, 0.53, 0.60, 0.82);
+    let fg_sharp_nodist = region_sharpness(&out_nodist.linear, 0.46, 0.53, 0.60, 0.82);
+    let bg_sharp_bypass = region_sharpness(&out_bypass.linear, 0.74, 0.08, 0.94, 0.38);
+    let bg_sharp_planar = region_sharpness(&out_planar.linear, 0.74, 0.08, 0.94, 0.38);
+
+    eprintln!(
+        "Daylight sharpness: FG bypass={fg_sharp_bypass:.4}, planar(Catmull-Rom)={fg_sharp_planar:.4}, nodist(exact)={fg_sharp_nodist:.4}; BG bypass={bg_sharp_bypass:.4}, planar={bg_sharp_planar:.4}"
+    );
+    assert!(
+        fg_sharp_nodist >= fg_sharp_bypass * 0.92,
+        "in-focus zero-distortion path lost sharpness: {fg_sharp_nodist:.4} vs bypass {fg_sharp_bypass:.4}"
+    );
+    assert!(
+        fg_sharp_planar >= fg_sharp_bypass * 0.70,
+        "in-focus Catmull-Rom distortion path lost too much sharpness: {fg_sharp_planar:.4} vs bypass {fg_sharp_bypass:.4}"
+    );
+    assert!(
+        bg_sharp_planar < bg_sharp_bypass * 0.35,
+        "background bars should be defocused by bokeh: {bg_sharp_planar:.4} vs bypass {bg_sharp_bypass:.4}"
+    );
+
+    // 4. Even vintage Helios 44-2 (highest veiling glare in catalog) must not blow out daylight walls!
+    renderer.upload_psf_atlas(&atlas_helios).expect("upload helios atlas");
+    let helios_params = RenderParams::for_lens(&helios, 1.5, 2.0, 50.0);
+    let out_helios = renderer.render_readback(&helios_params).expect("render daylight helios");
+    assert_finite_output(&out_helios, w, h);
+    assert_clean_highlight(&out_helios, 0.33, 0.67, "Helios in-focus sunlit wall");
+    assert_clean_highlight(&out_helios, 0.25, 0.22, "Helios defocused sunlit wall");
+}
+
+#[test]
+fn render_params_for_exotic_lenses_and_neutral_defaults() {
+    // Default values are clean and neutral including center=[0.5, 0.5] and softening=0.12.
+    let defaults = RenderParams::default();
+    assert!(defaults.extra_focus_distances_m.is_empty());
+    assert!((defaults.perspective_warp - 0.0).abs() < 1e-6);
+    assert!((defaults.field_curvature - 0.0).abs() < 1e-6);
+    assert!((defaults.lateral_ca - 0.0).abs() < 1e-6);
+    assert_eq!(defaults.field_warp_kind, 0);
+    assert!((defaults.field_warp_strength - 0.0).abs() < 1e-6);
+    assert_eq!(defaults.field_warp_center, [0.5, 0.5]);
+    assert!((defaults.field_warp_softening - 0.12).abs() < 1e-6);
+    assert!((defaults.field_warp_param - 0.0).abs() < 1e-6);
+
+    // Einstein Gravity 50mm auto-populates GravitationalWell field parameters.
+    let einstein = einstein_grav_50();
+    let p_ein = RenderParams::for_lens(&einstein, 1.25, 1.4, 50.0);
+    assert_eq!(p_ein.field_warp_kind, 1);
+    assert!((p_ein.field_warp_strength - 1.8).abs() < 1e-4);
+    assert_eq!(p_ein.field_warp_center, [0.5, 0.5]);
+    assert!((p_ein.field_warp_softening - 3.5 / 25.0).abs() < 1e-4);
+
+    // Hypercentric 35mm auto-populates positive hypercentric perspective_warp.
+    let hyper = hypercentric_35();
+    let p_hyp = RenderParams::for_lens(&hyper, 1.25, 2.0, 35.0);
+    assert!((p_hyp.perspective_warp - 0.72).abs() < 1e-4);
+
+    // Telecentric mode yields negative perspective_warp.
+    let mut tele = zeiss_planar_50();
+    tele.perspective_mode = PerspectiveMode::Telecentric;
+    let p_tele = RenderParams::for_lens(&tele, 1.25, 1.4, 50.0);
+    assert!(p_tele.perspective_warp < -0.5);
+
+    // Veselago Metamaterial 50mm allows unconstrained f/0.25 and propagates aberrations.
+    let mut veselago = veselago_meta_50();
+    veselago.aberrations.field_curvature = 0.85;
+    veselago.aberrations.lateral_ca = -0.65;
+    let p_ves = RenderParams::for_lens(&veselago, 1.0, 0.25, 50.0);
+    assert!((p_ves.f_stop - 0.25).abs() < 1e-4);
+    assert!((p_ves.field_curvature - 0.85).abs() < 1e-4);
+    assert!((p_ves.lateral_ca - (-0.65)).abs() < 1e-4);
+}
+
+#[test]
+fn advanced_multifocus_hypercentric_and_gravitational_field() {
+    let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
+    let (w, h) = (480u32, 320u32);
+    let photo = generate_studio_sample_photo(w, h);
+    let mut depth_est = StudioSceneDepthEstimator::new();
+    let depth = depth_est.estimate(&photo.image, &DepthRequest::default()).expect("estimate studio depth");
+
+    let cfg = PsfAtlasConfig {
+        kernel_size: 25,
+        num_fields: 6,
+        num_defocus: 7,
+        rays_per_wavelength: 1024,
+        spectral_target: SpectralTarget::LinearDisplayP3,
+    };
+
+    let planar = zeiss_planar_50();
+    let atlas_planar = generate_psf_atlas(&planar, 1.4, 0.55, &cfg);
+    renderer.upload_photo(101, &photo.image, &depth).expect("upload studio photo");
+    renderer.upload_psf_atlas(&atlas_planar).expect("upload planar atlas");
+
+    // 1. Multi-focus: simultaneously focus on foreground cup (0.55m) AND background lights (4.5m).
+    let mut single_055 = RenderParams::for_lens(&planar, 0.55, 1.4, 50.0);
+    single_055.output_color_space = ColorSpace::LinearSrgb;
+    single_055.character.bokeh_quality = BokehQuality::Export;
+    let out_single_055 = renderer.render_readback(&single_055).expect("render single 0.55m");
+    assert_finite_output(&out_single_055, w, h);
+
+    let mut single_450 = single_055.clone();
+    single_450.focus_distance_m = 4.50;
+    let out_single_450 = renderer.render_readback(&single_450).expect("render single 4.5m");
+    assert_finite_output(&out_single_450, w, h);
+
+    let mut multi_params = single_055.clone();
+    multi_params.extra_focus_distances_m = vec![4.50];
+    let out_multi = renderer.render_readback(&multi_params).expect("render multi-focus 0.55m + 4.5m");
+    assert_finite_output(&out_multi, w, h);
+
+    let fg_single_450 = region_sharpness(&out_single_450.linear, 0.15, 0.70, 0.32, 0.94);
+    let fg_multi = region_sharpness(&out_multi.linear, 0.15, 0.70, 0.32, 0.94);
+    let bg_single_055 = region_sharpness(&out_single_055.linear, 0.58, 0.06, 0.95, 0.36);
+    let bg_multi = region_sharpness(&out_multi.linear, 0.58, 0.06, 0.95, 0.36);
+
+    eprintln!(
+        "Multi-focus sharpness: FG (single@4.5m={fg_single_450:.4} -> multi={fg_multi:.4}), BG (single@0.55m={bg_single_055:.4} -> multi={bg_multi:.4})"
+    );
+    assert!(
+        fg_multi > fg_single_450 * 2.0,
+        "multi-focus foreground cup ({fg_multi:.4}) must be much sharper than single@4.5m ({fg_single_450:.4})"
+    );
+    assert!(
+        bg_multi > bg_single_055 * 2.0,
+        "multi-focus background lights ({bg_multi:.4}) must be much sharper than single@0.55m ({bg_single_055:.4})"
+    );
+
+    // Also verify DepthHeatmap highlights BOTH focus planes (0.55m and 4.50m) with orange contour bands.
+    let mut multi_heat = multi_params.clone();
+    multi_heat.view_mode = ViewMode::DepthHeatmap;
+    let out_multi_heat = renderer.render_readback(&multi_heat).expect("render multi-focus heatmap");
+    assert_finite_output(&out_multi_heat, w, h);
+    for (target_m, label) in [(0.55_f32, "FG 0.55m"), (4.50_f32, "BG 4.50m")] {
+        let best_px = depth
+            .meters
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| ((*a - target_m).abs()).total_cmp(&((*b - target_m).abs())))
+            .map(|(i, _)| i)
+            .expect("non-empty depth");
+        let off = best_px * 4;
+        let (r, g, b) =
+            (out_multi_heat.srgb_rgba8[off], out_multi_heat.srgb_rgba8[off + 1], out_multi_heat.srgb_rgba8[off + 2]);
+        assert!(r > 170 && r > g + 35 && r > b + 70, "expected orange contour on {label}, got ({r},{g},{b})");
+    }
+
+    // 2. Hypercentric (perspective_warp = 0.72) + Gravitational Well (kind = 1, strength = 1.8) + impossible f/0.25!
+    let mean_abs_diff = |a: &LinearRgbImage, b: &LinearRgbImage| -> f64 {
+        let mut sum = 0.0_f64;
+        for (pa, pb) in a.pixels.iter().zip(&b.pixels) {
+            sum += f64::from((pa[0] - pb[0]).abs() + (pa[1] - pb[1]).abs() + (pa[2] - pb[2]).abs());
+        }
+        sum / (a.pixels.len().max(1) as f64 * 3.0)
+    };
+
+    let mut hyper_params = single_055.clone();
+    hyper_params.focus_distance_m = 1.25;
+    hyper_params.perspective_warp = 0.72;
+    let out_hyper = renderer.render_readback(&hyper_params).expect("render hypercentric");
+    assert_finite_output(&out_hyper, w, h);
+
+    let mut neutral_125 = single_055.clone();
+    neutral_125.focus_distance_m = 1.25;
+    let out_neutral_125 = renderer.render_readback(&neutral_125).expect("render neutral 1.25m");
+    assert_finite_output(&out_neutral_125, w, h);
+
+    let diff_hyper = mean_abs_diff(&out_hyper.linear, &out_neutral_125.linear);
+    eprintln!("Hypercentric (0.72) mean abs diff vs neutral: {diff_hyper:.5}");
+    assert!(diff_hyper > 0.01, "hypercentric projection had no measurable visual effect ({diff_hyper:.6})");
+
+    let einstein = einstein_grav_50();
+    let atlas_einstein = generate_psf_atlas(&einstein, 1.4, 1.25, &cfg);
+    renderer.upload_psf_atlas(&atlas_einstein).expect("upload einstein atlas");
+    let mut grav_params = RenderParams::for_lens(&einstein, 1.25, 1.4, 50.0);
+    grav_params.output_color_space = ColorSpace::LinearSrgb;
+    grav_params.field_warp_kind = 1;
+    grav_params.field_warp_strength = 1.8;
+    let out_grav = renderer.render_readback(&grav_params).expect("render gravitational well");
+    assert_finite_output(&out_grav, w, h);
+
+    let mut grav_off = grav_params.clone();
+    grav_off.field_warp_kind = 0;
+    grav_off.field_warp_strength = 0.0;
+    let out_grav_off = renderer.render_readback(&grav_off).expect("render gravitational off");
+    let diff_grav = mean_abs_diff(&out_grav.linear, &out_grav_off.linear);
+    eprintln!("Gravitational Well (1.8) mean abs diff vs off: {diff_grav:.5}");
+    assert!(diff_grav > 0.01, "gravitational well field had no measurable visual effect ({diff_grav:.6})");
+
+    // Combined Hypercentric + Gravitational Well + Lateral CA + Field Curvature + impossible f/0.25!
+    let veselago = veselago_meta_50();
+    let atlas_f025 = generate_psf_atlas(&veselago, 0.25, 0.55, &cfg);
+    renderer.upload_psf_atlas(&atlas_f025).expect("upload veselago f/0.25 atlas");
+    let mut combo_params = RenderParams::for_lens(&veselago, 0.55, 0.25, 50.0);
+    combo_params.output_color_space = ColorSpace::LinearSrgb;
+    combo_params.perspective_warp = 0.72;
+    combo_params.field_warp_kind = 1;
+    combo_params.field_warp_strength = 1.8;
+    combo_params.field_curvature = 0.75;
+    combo_params.lateral_ca = 0.90;
+    let out_combo = renderer.render_readback(&combo_params).expect("render combo impossible f/0.25");
+    assert_finite_output(&out_combo, w, h);
+
+    // Impossible f/0.25 bokeh should produce dramatically softer / larger background blur than f/1.4!
+    let mut planar_unconstrained = zeiss_planar_50();
+    planar_unconstrained.allow_unconstrained_aperture = true;
+    let atlas_planar_f025 = generate_psf_atlas(&planar_unconstrained, 0.25, 0.55, &cfg);
+    renderer.upload_psf_atlas(&atlas_planar_f025).expect("upload planar f/0.25 atlas");
+    let mut pure_f025 = RenderParams::for_lens(&planar_unconstrained, 0.55, 0.25, 50.0);
+    pure_f025.output_color_space = ColorSpace::LinearSrgb;
+    pure_f025.character.bokeh_quality = BokehQuality::Export;
+    let out_f025 = renderer.render_readback(&pure_f025).expect("render pure impossible f/0.25");
+    assert_finite_output(&out_f025, w, h);
+    let bg_sharp_f025 = region_sharpness(&out_f025.linear, 0.58, 0.06, 0.95, 0.36);
+    let bg_fp_f14 = bright_footprint_count(&out_single_055.linear, 0.0, 0.0, 1.0, 0.27, 0.08);
+    let bg_fp_f025 = bright_footprint_count(&out_f025.linear, 0.0, 0.0, 1.0, 0.27, 0.08);
+    eprintln!(
+        "Impossible f/0.25 vs f/1.4: BG sharpness={bg_sharp_f025:.5} vs {bg_single_055:.5}, footprint={bg_fp_f025} vs {bg_fp_f14}"
+    );
+    assert!(
+        bg_sharp_f025 < bg_single_055 * 0.90 || bg_fp_f025 > bg_fp_f14,
+        "impossible f/0.25 should blur background further than f/1.4 (sharp {bg_sharp_f025:.5} vs {bg_single_055:.5}, fp {bg_fp_f025} vs {bg_fp_f14})"
+    );
+}
+
+#[test]
+fn summilux_35_corners_blur_smoothly_at_typical_focus() {
+    let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
+    let (w, h) = (640u32, 426u32);
+
+    // High-contrast 3px checkerboard across the entire frame (including all four corners) with
+    // an in-focus central subject island at 1.8m and distant background at 8.0m.
+    let mut img = LinearRgbImage::zeros(w, h, ColorSpace::LinearSrgb);
+    let mut depth_m = vec![8.0_f32; (w * h) as usize];
+    for y in 0..h {
+        let v = (y as f32 + 0.5) / h as f32;
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let checker = ((x / 3) + (y / 3)).is_multiple_of(2);
+            let rgb = if checker { [0.85, 0.85, 0.85] } else { [0.08, 0.08, 0.08] };
+            img.set(x, y, rgb);
+            if (0.38..=0.62).contains(&u) && (0.36..=0.64).contains(&v) {
+                depth_m[(y * w + x) as usize] = 1.8;
+            }
+        }
+    }
+
+    let depth = DepthMap::from_meters(w, h, depth_m, 640.0, FocalSource::Exif, "CornerChecker", 0.0);
+    let summilux = leica_summilux_35();
+    let atlas = generate_psf_atlas(&summilux, 1.4, 1.8, &fast_atlas_config());
+
+    renderer.upload_photo(201, &img, &depth).expect("upload corner checker photo");
+    renderer.upload_psf_atlas(&atlas).expect("upload summilux 35 atlas");
+
+    let mut bypass_params = RenderParams::for_lens(&summilux, 1.8, 1.4, 35.0);
+    bypass_params.view_mode = ViewMode::Bypass;
+    bypass_params.output_color_space = ColorSpace::LinearSrgb;
+    let out_bypass = renderer.render_readback(&bypass_params).expect("render summilux bypass");
+    assert_finite_output(&out_bypass, w, h);
+
+    let center_bypass = region_sharpness(&out_bypass.linear, 0.42, 0.40, 0.58, 0.60);
+    let corners: &[(&str, f32, f32, f32, f32)] = &[
+        ("top-left", 0.02, 0.02, 0.14, 0.16),
+        ("top-right", 0.86, 0.02, 0.98, 0.16),
+        ("bottom-left", 0.02, 0.84, 0.14, 0.98),
+        ("bottom-right", 0.86, 0.84, 0.98, 0.98),
+    ];
+
+    for quality in [BokehQuality::Interactive, BokehQuality::Export] {
+        let mut params = RenderParams::for_lens(&summilux, 1.8, 1.4, 35.0);
+        params.output_color_space = ColorSpace::LinearSrgb;
+        params.character.bokeh_quality = quality;
+        // Isolate pure optical bokeh blur (prevent vignetting/distortion from artificially changing corner energy).
+        params.character.vignetting_strength = 0.0;
+        params.character.distortion_strength = 0.0;
+        params.character.grain_strength = 0.0;
+        params.character.veiling_glare_strength = 0.0;
+
+        let out = renderer.render_readback(&params).expect("render summilux 35");
+        assert_finite_output(&out, w, h);
+
+        let center_sharp = region_sharpness(&out.linear, 0.42, 0.40, 0.58, 0.60);
+        eprintln!(
+            "Summilux 35mm f/1.4 ({quality:?}) center sharpness: rendered={center_sharp:.4} vs bypass={center_bypass:.4}"
+        );
+        assert!(
+            center_sharp >= center_bypass * 0.90,
+            "Summilux 35 ({quality:?}) in-focus center lost sharpness: {center_sharp:.4} vs bypass {center_bypass:.4}"
+        );
+
+        for &(label, u0, v0, u1, v1) in corners {
+            let corner_bypass = region_sharpness(&out_bypass.linear, u0, v0, u1, v1);
+            let corner_sharp = region_sharpness(&out.linear, u0, v0, u1, v1);
+            let drop_pct = (1.0 - corner_sharp / corner_bypass.max(1e-9)) * 100.0;
+            eprintln!(
+                "Summilux 35mm f/1.4 ({quality:?}) {label} corner: rendered={corner_sharp:.4} vs bypass={corner_bypass:.4} (drop={drop_pct:.1}%)"
+            );
+            assert!(
+                corner_sharp < corner_bypass * 0.35,
+                "Summilux 35 ({quality:?}) {label} corner was not sufficiently blurred: {corner_sharp:.4} vs bypass {corner_bypass:.4} (drop {drop_pct:.1}%, expected > 65%)"
+            );
+        }
+    }
+}
+
+#[test]
+fn subphysical_f020_blurs_all_regions_without_tile_seams() {
+    let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
+    let (w, h) = (800u32, 534u32);
+    let photo = generate_studio_sample_photo(w, h);
+    let mut depth_est = StudioSceneDepthEstimator::new();
+    let depth = depth_est.estimate(&photo.image, &DepthRequest::default()).expect("estimate studio depth");
+
+    let mut planar = zeiss_planar_50();
+    planar.allow_unconstrained_aperture = true;
+    let atlas = generate_psf_atlas(&planar, 0.20, 1.25, &fast_atlas_config());
+
+    renderer.upload_photo(202, &photo.image, &depth).expect("upload studio photo");
+    renderer.upload_psf_atlas(&atlas).expect("upload planar f/0.20 atlas");
+
+    let mut bypass_params = RenderParams::for_lens(&planar, 1.25, 0.20, 50.0);
+    bypass_params.view_mode = ViewMode::Bypass;
+    bypass_params.output_color_space = ColorSpace::LinearSrgb;
+    let out_bypass = renderer.render_readback(&bypass_params).expect("render f/0.20 bypass");
+    assert_finite_output(&out_bypass, w, h);
+
+    let bg_sharp_bypass = region_sharpness(&out_bypass.linear, 0.58, 0.06, 0.95, 0.36);
+    let fg_sharp_bypass = region_sharpness(&out_bypass.linear, 0.17, 0.76, 0.27, 0.94);
+
+    let luma_at = |img: &LinearRgbImage, x: u32, y: u32| -> f64 {
+        let p = img.get(x, y);
+        0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])
+    };
+
+    let roi_mean_luma = |img: &LinearRgbImage, u0: f32, v0: f32, u1: f32, v1: f32| -> f64 {
+        let x0 = ((u0 * img.width as f32) as u32).min(img.width.saturating_sub(1));
+        let x1 = ((u1 * img.width as f32) as u32).clamp(x0 + 1, img.width);
+        let y0 = ((v0 * img.height as f32) as u32).min(img.height.saturating_sub(1));
+        let y1 = ((v1 * img.height as f32) as u32).clamp(y0 + 1, img.height);
+        let mut sum = 0.0_f64;
+        let mut count = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                sum += luma_at(img, x, y);
+                count += 1;
+            }
+        }
+        sum / count.max(1) as f64
+    };
+
+    let vase_left_bypass = roi_mean_luma(&out_bypass.linear, 0.435, 0.46, 0.475, 0.55);
+    let vase_right_bypass = roi_mean_luma(&out_bypass.linear, 0.485, 0.46, 0.525, 0.55);
+
+    for quality in [BokehQuality::Interactive, BokehQuality::Export] {
+        let mut params = RenderParams::for_lens(&planar, 1.25, 0.20, 50.0);
+        params.output_color_space = ColorSpace::LinearSrgb;
+        params.character.bokeh_quality = quality;
+        // Disable radial distortion so 8x8 tile boundaries stay aligned to pixel multiples of 8.
+        params.character.distortion_strength = 0.0;
+        params.character.grain_strength = 0.0;
+
+        let out = renderer.render_readback(&params).expect("render f/0.20 studio");
+        assert_finite_output(&out, w, h);
+
+        // 1. Background is smoothly blurred.
+        let bg_sharp = region_sharpness(&out.linear, 0.58, 0.06, 0.95, 0.36);
+        assert!(
+            bg_sharp < bg_sharp_bypass * 0.25,
+            "f/0.20 ({quality:?}) background not strongly blurred: {bg_sharp:.5} vs bypass {bg_sharp_bypass:.5}"
+        );
+
+        // 2. Foreground cup is smoothly blurred with NO sharp horizontal step discontinuity across its interior.
+        let fg_sharp = region_sharpness(&out.linear, 0.17, 0.76, 0.27, 0.94);
+        assert!(
+            fg_sharp < fg_sharp_bypass * 0.30,
+            "f/0.20 ({quality:?}) foreground cup not smoothly blurred: {fg_sharp:.5} vs bypass {fg_sharp_bypass:.5}"
+        );
+
+        let cup_x0 = (0.18 * w as f32) as u32;
+        let cup_x1 = (0.26 * w as f32) as u32;
+        let cup_y0 = (0.78 * h as f32) as u32;
+        let cup_y1 = (0.94 * h as f32) as u32;
+        let mut cup_rows = Vec::with_capacity((cup_y1 - cup_y0) as usize);
+        for y in cup_y0..cup_y1 {
+            let mut sum = 0.0_f64;
+            for x in cup_x0..cup_x1 {
+                sum += luma_at(&out.linear, x, y);
+            }
+            cup_rows.push(sum / (cup_x1 - cup_x0).max(1) as f64);
+        }
+        let max_cup_row_diff = cup_rows.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0_f64, f64::max);
+        let max_cup_second_diff = cup_rows.windows(3).map(|w| (w[2] - 2.0 * w[1] + w[0]).abs()).fold(0.0_f64, f64::max);
+        eprintln!(
+            "f/0.20 ({quality:?}) cup interior vertical smoothness: max_d1={max_cup_row_diff:.5}, max_d2={max_cup_second_diff:.5}"
+        );
+        assert!(
+            max_cup_row_diff < 0.025 && max_cup_second_diff < 0.015,
+            "f/0.20 ({quality:?}) detected sharp horizontal step across foreground cup interior: max_d1={max_cup_row_diff:.5}, max_d2={max_cup_second_diff:.5}"
+        );
+
+        // 3. Mid-focus vase has NO 8x8 tile staircase seam across its terracotta belly (which
+        // straddles the foreground cup's dilated 8x8 tile boundary).
+        let vx0 = (0.435 * w as f32) as u32;
+        let vx1 = (0.525 * w as f32) as u32;
+        let vy0 = (0.46 * h as f32) as u32;
+        let vy1 = (0.55 * h as f32) as u32;
+
+        let mut max_tile_col_diff = 0.0_f64;
+        let mut max_nontile_col_diff = 0.0_f64;
+        for x in (vx0 + 1)..vx1 {
+            let mut sum = 0.0_f64;
+            for y in vy0..vy1 {
+                sum += (luma_at(&out.linear, x, y) - luma_at(&out.linear, x - 1, y)).abs();
+            }
+            let d = sum / (vy1 - vy0).max(1) as f64;
+            if x.is_multiple_of(8) {
+                max_tile_col_diff = max_tile_col_diff.max(d);
+            } else {
+                max_nontile_col_diff = max_nontile_col_diff.max(d);
+            }
+        }
+
+        let mut max_tile_row_diff = 0.0_f64;
+        let mut max_nontile_row_diff = 0.0_f64;
+        for y in (vy0 + 1)..vy1 {
+            let mut sum = 0.0_f64;
+            for x in vx0..vx1 {
+                sum += (luma_at(&out.linear, x, y) - luma_at(&out.linear, x, y - 1)).abs();
+            }
+            let d = sum / (vx1 - vx0).max(1) as f64;
+            if y.is_multiple_of(8) {
+                max_tile_row_diff = max_tile_row_diff.max(d);
+            } else {
+                max_nontile_row_diff = max_nontile_row_diff.max(d);
+            }
+        }
+
+        let vase_left_ratio = roi_mean_luma(&out.linear, 0.435, 0.46, 0.475, 0.55) / vase_left_bypass.max(1e-5);
+        let vase_right_ratio = roi_mean_luma(&out.linear, 0.485, 0.46, 0.525, 0.55) / vase_right_bypass.max(1e-5);
+        let lr_rel_diff = (vase_left_ratio - vase_right_ratio).abs() / vase_right_ratio.max(1e-5);
+
+        eprintln!(
+            "f/0.20 ({quality:?}) vase seam check: col(tile={max_tile_col_diff:.5} vs non={max_nontile_col_diff:.5}), row(tile={max_tile_row_diff:.5} vs non={max_nontile_row_diff:.5}), L/R ratio=({vase_left_ratio:.3} vs {vase_right_ratio:.3}, rel={lr_rel_diff:.3})"
+        );
+        assert!(
+            max_tile_col_diff <= max_nontile_col_diff * 1.8 + 0.008,
+            "f/0.20 ({quality:?}) detected vertical 8x8 tile seam across vase: tile={max_tile_col_diff:.5} vs non-tile={max_nontile_col_diff:.5}"
+        );
+        assert!(
+            max_tile_row_diff <= max_nontile_row_diff * 1.8 + 0.008,
+            "f/0.20 ({quality:?}) detected horizontal 8x8 tile seam across vase: tile={max_tile_row_diff:.5} vs non-tile={max_nontile_row_diff:.5}"
+        );
+        assert!(
+            lr_rel_diff < 0.25,
+            "f/0.20 ({quality:?}) vase left vs right luminance ratio diverged across tile halo: left={vase_left_ratio:.3} vs right={vase_right_ratio:.3} (rel={lr_rel_diff:.3})"
+        );
+    }
+}
+
+#[test]
+fn blackhole_quadruplet_produces_sharp_normal_image() {
+    let lens = schwarzschild_quad_50();
+    assert_eq!(lens.elements, 0);
+    assert_eq!(lens.groups, 0);
+    assert!(lens.unbalanced_primary_field().is_none());
+
+    // 16-BH Scherzer-Krivanek quadruplet must use 100% pure ray-traced optics (no fake single-BH screen-space warp).
+    let mut bh_params = RenderParams::for_lens(&lens, 1.25, 2.8, 50.0);
+    assert_eq!(bh_params.field_warp_kind, 0, "16-BH quadruplet must not activate single-BH screen-space Einstein warp");
+    assert!(bh_params.field_warp_strength.abs() < 1e-6);
+
+    let cfg = PsfAtlasConfig {
+        kernel_size: 25,
+        num_fields: 6,
+        num_defocus: 9,
+        rays_per_wavelength: 1024,
+        spectral_target: SpectralTarget::LinearDisplayP3,
+    };
+    let atlas = generate_psf_atlas(&lens, 2.8, 1.25, &cfg);
+
+    let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
+    let (w, h) = (640u32, 426u32);
+    let photo = generate_studio_sample_photo(w, h);
+    let mut depth_est = StudioSceneDepthEstimator::new();
+    let depth = depth_est.estimate(&photo.image, &DepthRequest::default()).expect("estimate studio depth");
+
+    renderer.upload_photo(303, &photo.image, &depth).expect("upload studio photo");
+    renderer.upload_psf_atlas(&atlas).expect("upload 16-BH quadruplet PSF atlas");
+
+    // Bypass baseline.
+    let mut bypass_params = RenderParams::for_lens(&lens, 1.25, 2.8, 50.0);
+    bypass_params.view_mode = ViewMode::Bypass;
+    bypass_params.output_color_space = ColorSpace::LinearSrgb;
+    let out_bypass = renderer.render_readback(&bypass_params).expect("render 16-BH bypass");
+    assert_finite_output(&out_bypass, w, h);
+
+    // Full Metal render through 16 black holes and 0 glass elements at f/2.8, focus = 1.25 m.
+    bh_params.output_color_space = ColorSpace::LinearSrgb;
+    bh_params.character.bokeh_quality = BokehQuality::Export;
+    let out_bh = renderer.render_readback(&bh_params).expect("render 16-BH quadruplet");
+    // 1. All output pixels are finite and non-NaN.
+    assert_finite_output(&out_bh, w, h);
+
+    // 2. In-focus resolution target (~1.25 m, u = 0.66..0.80, v = 0.42..0.66) stays crisp and sharp!
+    let target_sharp_bypass = region_sharpness(&out_bypass.linear, 0.66, 0.42, 0.80, 0.66);
+    let target_sharp_bh = region_sharpness(&out_bh.linear, 0.66, 0.42, 0.80, 0.66);
+
+    // 3. Background lights (4.5 m+, u = 0.58..0.95, v = 0.06..0.36) blur smoothly vs Bypass!
+    let bg_sharp_bypass = region_sharpness(&out_bypass.linear, 0.58, 0.06, 0.95, 0.36);
+    let bg_sharp_bh = region_sharpness(&out_bh.linear, 0.58, 0.06, 0.95, 0.36);
+
+    eprintln!(
+        "Singulux 50mm f/2.8 APO-GR @ 1.25m: target sharp={target_sharp_bh:.4} vs bypass={target_sharp_bypass:.4} ({:.1}%); BG sharp={bg_sharp_bh:.4} vs bypass={bg_sharp_bypass:.4} ({:.1}%)",
+        100.0 * target_sharp_bh / target_sharp_bypass.max(1e-9),
+        100.0 * bg_sharp_bh / bg_sharp_bypass.max(1e-9),
+    );
+    assert!(
+        target_sharp_bh >= target_sharp_bypass * 0.55,
+        "16-BH quadruplet in-focus resolution target lost too much sharpness: {target_sharp_bh:.4} vs bypass {target_sharp_bypass:.4}"
+    );
+    assert!(
+        bg_sharp_bh < bg_sharp_bypass * 0.45,
+        "16-BH quadruplet background lights should blur smoothly: {bg_sharp_bh:.4} vs bypass {bg_sharp_bypass:.4}"
+    );
+
+    // 4a. Zero white-balance color cast on the Studio resolution card relative to Bypass.
+    let roi_mean_rgb = |img: &LinearRgbImage, u0: f32, v0: f32, u1: f32, v1: f32| -> [f64; 3] {
+        let x0 = ((u0 * img.width as f32) as u32).min(img.width.saturating_sub(1));
+        let x1 = ((u1 * img.width as f32) as u32).clamp(x0 + 1, img.width);
+        let y0 = ((v0 * img.height as f32) as u32).min(img.height.saturating_sub(1));
+        let y1 = ((v1 * img.height as f32) as u32).clamp(y0 + 1, img.height);
+        let mut sum = [0.0_f64; 3];
+        let mut count = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = img.get(x, y);
+                for c in 0..3 {
+                    sum[c] += f64::from(p[c]);
+                }
+                count += 1;
+            }
+        }
+        let inv = 1.0 / count.max(1) as f64;
+        [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+    };
+
+    let card_bp = roi_mean_rgb(&out_bypass.linear, 0.67, 0.43, 0.79, 0.65);
+    let card_bh = roi_mean_rgb(&out_bh.linear, 0.67, 0.43, 0.79, 0.65);
+    let gains =
+        [card_bh[0] / card_bp[0].max(1e-6), card_bh[1] / card_bp[1].max(1e-6), card_bh[2] / card_bp[2].max(1e-6)];
+    let mean_gain = (gains[0] + gains[1] + gains[2]) / 3.0;
+    let norm_gains = [gains[0] / mean_gain, gains[1] / mean_gain, gains[2] / mean_gain];
+    let card_wb_spread =
+        norm_gains.into_iter().fold(f64::NEG_INFINITY, f64::max) - norm_gains.into_iter().fold(f64::INFINITY, f64::min);
+    assert!(
+        card_wb_spread < 0.03,
+        "16-BH quadruplet introduced color cast on resolution card: spread={card_wb_spread:.5}, norm_gains={norm_gains:?}"
+    );
+
+    // 4b. Direct achromatic white-balance check on a pure neutral gray target at 1.25 m
+    // (zero chromatic aberration — General Relativity's exact equivalence principle).
+    let (gw, gh) = (160u32, 120u32);
+    let gray_img =
+        LinearRgbImage::from_pixels(gw, gh, vec![[0.50, 0.50, 0.50]; (gw * gh) as usize], ColorSpace::LinearSrgb);
+    let gray_depth =
+        DepthMap::from_meters(gw, gh, vec![1.25_f32; (gw * gh) as usize], 222.0, FocalSource::Exif, "NeutralGray", 0.0);
+    renderer.upload_photo(304, &gray_img, &gray_depth).expect("upload neutral gray target");
+    let out_gray = renderer.render_readback(&bh_params).expect("render neutral gray through 16-BH");
+    assert_finite_output(&out_gray, gw, gh);
+
+    let gray_rgb = roi_mean_rgb(&out_gray.linear, 0.35, 0.35, 0.65, 0.65);
+    let gray_spread =
+        gray_rgb.into_iter().fold(f64::NEG_INFINITY, f64::max) - gray_rgb.into_iter().fold(f64::INFINITY, f64::min);
+    eprintln!(
+        "16-BH neutral gray target mean RGB={gray_rgb:?}, channel spread={gray_spread:.6}, card_wb_spread={card_wb_spread:.6}"
+    );
+    assert!(
+        gray_spread < 0.03,
+        "16-BH quadruplet neutral gray target must stay achromatic (spread < 0.03), got {gray_spread:.5} (rgb={gray_rgb:?})"
+    );
+}

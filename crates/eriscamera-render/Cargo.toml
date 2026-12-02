@@ -1,0 +1,20 @@
+[package]
+name = "eriscamera-render"
+description = "Cross-platform wgpu optical bokeh, aberration, and sensor character renderer (Metal + Vulkan)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+bytemuck.workspace = true
+eriscamera-depth.workspace = true
+eriscamera-image.workspace = true
+eriscamera-optics.workspace = true
+half.workspace = true
+pollster.workspace = true
+raw-window-handle.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
