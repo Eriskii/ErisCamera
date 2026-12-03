@@ -2,9 +2,12 @@
 //! Core ML Depth Pro 2 inference, model downloads, exports, and modal AppKit panels.
 
 use std::cell::{OnceCell, RefCell};
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use dispatch2::DispatchQueue;
@@ -14,10 +17,12 @@ use eriscamera_core::{
 };
 use eriscamera_depth::{DepthModelVariant, ModelComponent};
 use eriscamera_image::{
-    DecodeOptions, ExportFormat, ToneMapCurve, export_image, export_rgba8_display, load_photo, smart_export_format,
+    ColorSpace, DecodeOptions, ExportFormat, ToneMapCurve, export_image, export_rgba8_display, load_photo,
+    smart_export_format,
 };
 use eriscamera_optics::{
-    AberrationOverrides, Lens3dCamera, LensPrescription, PerspectiveMode, render_lens_3d_png, render_lens_3d_rgba,
+    AberrationOverrides, Lens3dCamera, LensPrescription, PerspectiveMode, PsfAtlasConfig, SpectralTarget,
+    generate_psf_atlas, render_lens_3d_png, render_lens_3d_rgba, render_mini_optics_card_rgba_with_bg,
     render_psf_gallery_png, render_ray_diagram_png, zeiss_planar_50,
 };
 use eriscamera_render::{
@@ -33,13 +38,17 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSString, ns_string};
 use objc2_uniform_type_identifiers::{
-    UTType, UTTypeImage, UTTypeJPEG, UTTypeJSON, UTTypePNG, UTTypeRAWImage, UTTypeTIFF,
+    UTType, UTTypeImage, UTTypeJPEG, UTTypeJSON, UTTypePNG, UTTypePlainText, UTTypeRAWImage, UTTypeTIFF,
 };
 
 use crate::coords::{ViewportGeometry, next_focus_offset_uv, pan_by_delta, zoom_around_cursor};
 use crate::gui::controls::{Action, make_semantic_label};
 use crate::gui::inspector::{InspectorPanel, InspectorSyncState, UiAction, tier_label};
 use crate::gui::lens_editor::{LensEditorEvent, LensEditorWindow, make_lens_slug};
+use crate::gui::lens_picker::{
+    LensPickerEntry, LensPickerEvent, LensPickerFilter, LensPickerWindow, PICKER_CUTAWAY_PX_H, PICKER_CUTAWAY_PX_W,
+    PickerLensKey,
+};
 use crate::gui::lens_viewer_3d::{LensViewer3dWindow, Render3dFn};
 use crate::gui::toolbar::ToolbarController;
 use crate::gui::viewport::{ViewportEvent, ViewportHudState, ViewportView};
@@ -100,8 +109,13 @@ pub struct AppController {
     mtm: MainThreadMarker,
     state: RefCell<AppState>,
     ui: OnceCell<UiHandles>,
+    lens_picker: OnceCell<LensPickerWindow>,
     lens_editor: OnceCell<LensEditorWindow>,
     lens_viewer_3d: OnceCell<LensViewer3dWindow>,
+    picker_generation: Arc<AtomicU64>,
+    picker_preview_sig: RefCell<Option<(u64, i32, bool)>>,
+    picker_rendered_previews: RefCell<HashSet<PickerLensKey>>,
+    picker_rendered_cutaways: RefCell<HashSet<PickerLensKey>>,
 }
 
 impl AppController {
@@ -130,8 +144,13 @@ impl AppController {
             mtm,
             state: RefCell::new(state),
             ui: OnceCell::new(),
+            lens_picker: OnceCell::new(),
             lens_editor: OnceCell::new(),
             lens_viewer_3d: OnceCell::new(),
+            picker_generation: Arc::new(AtomicU64::new(0)),
+            picker_preview_sig: RefCell::new(None),
+            picker_rendered_previews: RefCell::new(HashSet::new()),
+            picker_rendered_cutaways: RefCell::new(HashSet::new()),
         });
         ACTIVE_CONTROLLER.with(|slot| *slot.borrow_mut() = Rc::downgrade(&ctrl));
         Ok(ctrl)
@@ -149,6 +168,10 @@ impl AppController {
 
     /// Closes any auxiliary windows and detaches the Metal surface safely on main-window close.
     pub fn on_main_window_will_close(&self) {
+        self.picker_generation.fetch_add(1, Ordering::Relaxed);
+        if let Some(picker) = self.lens_picker.get() {
+            picker.close();
+        }
         if let Some(editor) = self.lens_editor.get() {
             editor.close();
         }
@@ -201,6 +224,7 @@ impl AppController {
         self.render_and_sync();
         self.sync_lens_editor_if_open();
         self.sync_lens_3d_viewer_if_open();
+        self.sync_lens_picker_if_open(false, true);
     }
 
     /// Decodes a photograph and computes Apple Depth Pro 2 Core ML (or fallback) depth off the main thread.
@@ -274,6 +298,7 @@ impl AppController {
                 }
                 ctrl.render_and_sync();
                 ctrl.sync_lens_3d_viewer_if_open();
+                ctrl.sync_lens_picker_if_open(false, true);
                 if let Some(err) = open_error {
                     ctrl.show_error_alert("Could Not Open Photo", &err);
                 }
@@ -423,6 +448,7 @@ impl AppController {
                 self.set_advanced_mode(next);
             }
             UiAction::SetAdvancedMode(enabled) => self.set_advanced_mode(enabled),
+            UiAction::OpenLensPicker => self.open_lens_picker(),
             UiAction::OpenLensEditor => self.open_lens_editor(),
             UiAction::OpenLens3dViewer => self.open_lens_3d_viewer(),
             UiAction::ImportLens => self.prompt_import_lens(),
@@ -450,6 +476,7 @@ impl AppController {
                 self.render_and_sync();
                 self.sync_lens_editor_if_open();
                 self.sync_lens_3d_viewer_if_open();
+                self.sync_lens_picker_if_open(false, false);
             }
             UiAction::SelectAperture(f_stop) => {
                 {
@@ -903,6 +930,304 @@ impl AppController {
         }
         self.render_and_sync();
         self.sync_lens_editor_if_open();
+        self.sync_lens_picker_if_open(false, true);
+    }
+
+    fn collect_picker_entries(&self) -> (Vec<LensPickerEntry>, Option<String>) {
+        let st = self.state.borrow();
+        let active_id = st.session.as_ref().and_then(|s| s.selected_lens_id.clone());
+        let mut entries = Vec::new();
+        entries.push(LensPickerEntry::native_bypass());
+        for l in st.engine.lenses() {
+            entries.push(LensPickerEntry::from_lens(l, false));
+        }
+        for l in st.engine.exotic_lenses() {
+            entries.push(LensPickerEntry::from_lens(l, false));
+        }
+        for l in st.engine.custom_lenses() {
+            entries.push(LensPickerEntry::from_lens(l, true));
+        }
+        (entries, active_id)
+    }
+
+    /// Opens or focuses the Visual Lens Library & Picker window (`⌘K`) showing live rendered
+    /// previews of the current photo and 2D optical cutaways for every lens.
+    pub fn open_lens_picker(&self) {
+        let (entries, active_id) = self.collect_picker_entries();
+
+        if let Some(picker) = self.lens_picker.get() {
+            picker.set_entries(entries, active_id);
+            picker.show();
+            self.refresh_lens_picker_previews(false);
+            return;
+        }
+
+        let picker = LensPickerWindow::new(self.mtm, move |event| {
+            let ctrl = ACTIVE_CONTROLLER.with(|slot| slot.borrow().upgrade());
+            let Some(ctrl) = ctrl else {
+                return;
+            };
+            match event {
+                LensPickerEvent::SelectLens(lens_id) => ctrl.handle_ui_action(UiAction::SelectLens(lens_id)),
+                LensPickerEvent::SelectAndClose(lens_id) => {
+                    ctrl.handle_ui_action(UiAction::SelectLens(lens_id));
+                    if let Some(p) = ctrl.lens_picker.get() {
+                        p.close();
+                    }
+                    ctrl.picker_generation.fetch_add(1, Ordering::Relaxed);
+                }
+                LensPickerEvent::ImportLens => ctrl.prompt_import_lens(),
+                LensPickerEvent::OpenLensLab => ctrl.open_lens_editor(),
+                LensPickerEvent::Closed => {
+                    ctrl.picker_generation.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        picker.set_entries(entries, active_id);
+        picker.show();
+        let _ = self.lens_picker.set(picker);
+        self.refresh_lens_picker_previews(false);
+    }
+
+    fn sync_lens_picker_if_open(&self, rebuild_entries: bool, refresh_previews: bool) {
+        let Some(picker) = self.lens_picker.get() else {
+            return;
+        };
+        if rebuild_entries {
+            let (entries, active_id) = self.collect_picker_entries();
+            picker.set_entries(entries, active_id);
+        } else {
+            let active_id = self.state.borrow().session.as_ref().and_then(|s| s.selected_lens_id.clone());
+            picker.set_active_lens(active_id);
+        }
+        if picker.is_visible() && (rebuild_entries || refresh_previews) {
+            self.refresh_lens_picker_previews(refresh_previews);
+        }
+    }
+
+    /// Streams 2D cutaways and live Metal GPU current-photo previews into the Visual Lens Picker
+    /// off the main thread with instant cancellation on photo/focus/close changes.
+    fn refresh_lens_picker_previews(&self, force_clear_previews: bool) {
+        let Some(picker) = self.lens_picker.get() else {
+            return;
+        };
+        if !picker.is_visible() {
+            return;
+        }
+
+        let job = {
+            let st = self.state.borrow();
+            let Some(sess) = st.session.as_ref() else {
+                return;
+            };
+            let focus_centis = (sess.focus_distance_m * 100.0).round() as i32;
+            let sig = (sess.photo_id, focus_centis, sess.realistic_materials);
+            let mut all_lenses = Vec::new();
+            all_lenses.extend(st.engine.lenses().iter().cloned());
+            all_lenses.extend(st.engine.exotic_lenses().iter().cloned());
+            all_lenses.extend(st.engine.custom_lenses().iter().cloned());
+            (
+                sig,
+                sess.preview_image.clone(),
+                sess.preview_depth.clone(),
+                sess.focus_distance_m,
+                sess.extra_focus_points.iter().map(|p| p.distance_m).collect::<Vec<f32>>(),
+                sess.distance_mapping,
+                sess.realistic_materials,
+                sess.character.tonemap_curve,
+                sess.character.exposure_ev,
+                sess.full_photo.metadata.effective_35mm_focal().unwrap_or(sess.full_depth.focal_length_35mm_equiv),
+                all_lenses,
+            )
+        };
+
+        let (
+            sig,
+            src_img,
+            src_depth,
+            focus_m,
+            extra_focus,
+            dist_mapping,
+            realistic_materials,
+            tonemap_curve,
+            exposure_ev,
+            src_focal_mm,
+            all_lenses,
+        ) = job;
+
+        let sig_changed = *self.picker_preview_sig.borrow() != Some(sig) || force_clear_previews;
+        if sig_changed {
+            *self.picker_preview_sig.borrow_mut() = Some(sig);
+            self.picker_rendered_previews.borrow_mut().clear();
+            picker.clear_previews();
+        }
+
+        let already_previews = self.picker_rendered_previews.borrow().clone();
+        let already_cutaways = self.picker_rendered_cutaways.borrow().clone();
+
+        let cutaway_jobs: Vec<(PickerLensKey, LensPrescription)> = all_lenses
+            .iter()
+            .filter_map(|l| {
+                let k = l.geometry_hash();
+                if already_cutaways.contains(&k) { None } else { Some((k, l.clone())) }
+            })
+            .collect();
+
+        let preview_jobs: Vec<(PickerLensKey, LensPrescription)> = all_lenses
+            .iter()
+            .filter_map(|l| {
+                let k = l.geometry_hash();
+                if already_previews.contains(&k) { None } else { Some((k, l.clone())) }
+            })
+            .collect();
+
+        let need_bypass_preview = !already_previews.contains(&0);
+        if cutaway_jobs.is_empty() && preview_jobs.is_empty() && !need_bypass_preview {
+            picker.set_render_progress(None);
+            return;
+        }
+
+        let my_gen = self.picker_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen_flag = Arc::clone(&self.picker_generation);
+        let total_previews = preview_jobs.len() + usize::from(need_bypass_preview);
+        if total_previews > 0 {
+            picker.set_render_progress(Some((0, total_previews)));
+        }
+
+        thread::spawn(move || {
+            // 1. Stream crisp 2× Retina 2D optical bench cutaways first (CPU, ~2-4ms/lens).
+            for (key, lens) in cutaway_jobs {
+                if gen_flag.load(Ordering::Relaxed) != my_gen {
+                    return;
+                }
+                let rgba = render_mini_optics_card_rgba_with_bg(
+                    &lens,
+                    lens.max_aperture,
+                    PICKER_CUTAWAY_PX_W,
+                    PICKER_CUTAWAY_PX_H,
+                    [14, 17, 23, 255],
+                );
+                let gen_check = Arc::clone(&gen_flag);
+                on_main_controller(move |ctrl| {
+                    if gen_check.load(Ordering::Relaxed) != my_gen {
+                        return;
+                    }
+                    ctrl.picker_rendered_cutaways.borrow_mut().insert(key);
+                    if let Some(p) = ctrl.lens_picker.get() {
+                        p.set_cutaway_image(key, PICKER_CUTAWAY_PX_W, PICKER_CUTAWAY_PX_H, rgba);
+                    }
+                });
+            }
+
+            if preview_jobs.is_empty() && !need_bypass_preview {
+                return;
+            }
+
+            // 2. Downscale current photo + depth ONCE to fast thumbnail resolution (max 288 px).
+            let thumb_img = src_img.resize_fit(288);
+            let tw = thumb_img.width;
+            let th = thumb_img.height;
+            let thumb_depth = src_depth.resize_bilinear(tw, th);
+
+            // Render a quick placeholder + bypass preview on a dedicated lightweight Metal renderer.
+            let Ok(mut renderer) = OpticalRenderer::new_headless() else {
+                on_main_controller(move |ctrl| {
+                    if let Some(p) = ctrl.lens_picker.get() {
+                        p.set_render_progress(None);
+                    }
+                });
+                return;
+            };
+            if renderer.upload_photo(sig.0.wrapping_mul(31).wrapping_add(1), &thumb_img, &thumb_depth).is_err() {
+                return;
+            }
+
+            let mut done = 0usize;
+            if need_bypass_preview {
+                let mut bypass_params = RenderParams::for_lens(&zeiss_planar_50(), focus_m, 1.4, src_focal_mm);
+                bypass_params.view_mode = ViewMode::Bypass;
+                bypass_params.output_color_space = ColorSpace::LinearSrgb;
+                bypass_params.character.tonemap_curve = tonemap_curve;
+                bypass_params.character.exposure_ev = exposure_ev;
+                if let Ok(out) = renderer.render_readback(&bypass_params) {
+                    done += 1;
+                    let rgba_placeholder = out.srgb_rgba8.clone();
+                    let rgba_bypass = out.srgb_rgba8;
+                    let gen_check = Arc::clone(&gen_flag);
+                    on_main_controller(move |ctrl| {
+                        if gen_check.load(Ordering::Relaxed) != my_gen {
+                            return;
+                        }
+                        ctrl.picker_rendered_previews.borrow_mut().insert(0);
+                        if let Some(p) = ctrl.lens_picker.get() {
+                            p.set_placeholder_preview(tw, th, rgba_placeholder);
+                            p.set_preview_image(0, tw, th, rgba_bypass);
+                            p.set_render_progress(if done >= total_previews {
+                                None
+                            } else {
+                                Some((done, total_previews))
+                            });
+                        }
+                    });
+                }
+            }
+
+            let atlas_cfg = PsfAtlasConfig {
+                kernel_size: 17,
+                num_fields: 4,
+                num_defocus: 5,
+                rays_per_wavelength: 192,
+                spectral_target: SpectralTarget::LinearSrgb,
+                realistic_materials,
+            };
+
+            for (key, lens) in preview_jobs {
+                if gen_flag.load(Ordering::Relaxed) != my_gen {
+                    return;
+                }
+                let f_stop = lens.max_aperture as f32;
+                let atlas = generate_psf_atlas(&lens, f64::from(f_stop), f64::from(focus_m), &atlas_cfg);
+                if renderer.upload_psf_atlas(&atlas).is_err() {
+                    continue;
+                }
+                let mut params = RenderParams::for_lens(&lens, focus_m, f_stop, src_focal_mm);
+                params.extra_focus_distances_m = extra_focus.clone();
+                params.distance_mapping = dist_mapping;
+                params.realistic_materials = realistic_materials;
+                params.output_color_space = ColorSpace::LinearSrgb;
+                params.character.bokeh_quality = BokehQuality::Interactive;
+                params.character.tonemap_curve = tonemap_curve;
+                params.character.exposure_ev = exposure_ev;
+                if let Ok(out) = renderer.render_readback(&params) {
+                    done += 1;
+                    let rgba = out.srgb_rgba8;
+                    let gen_check = Arc::clone(&gen_flag);
+                    on_main_controller(move |ctrl| {
+                        if gen_check.load(Ordering::Relaxed) != my_gen {
+                            return;
+                        }
+                        ctrl.picker_rendered_previews.borrow_mut().insert(key);
+                        if let Some(p) = ctrl.lens_picker.get() {
+                            p.set_preview_image(key, tw, th, rgba);
+                            p.set_render_progress(if done >= total_previews {
+                                None
+                            } else {
+                                Some((done, total_previews))
+                            });
+                        }
+                    });
+                }
+            }
+
+            let gen_check = Arc::clone(&gen_flag);
+            on_main_controller(move |ctrl| {
+                if gen_check.load(Ordering::Relaxed) == my_gen
+                    && let Some(p) = ctrl.lens_picker.get()
+                {
+                    p.set_render_progress(None);
+                }
+            });
+        });
     }
 
     fn set_show_lens_banner(&self, enabled: bool) {
@@ -1086,6 +1411,7 @@ impl AppController {
                 self.render_and_sync();
                 self.sync_lens_editor_if_open();
                 self.sync_lens_3d_viewer_if_open();
+                self.sync_lens_picker_if_open(true, false);
             }
             Err(err) => {
                 self.show_error_alert("Could Not Save Lens", &err);
@@ -1641,16 +1967,22 @@ impl AppController {
         panel.setCanChooseFiles(true);
         panel.setCanChooseDirectories(false);
         panel.setAllowsMultipleSelection(false);
-        panel.setTitle(Some(ns_string!("Import Lens Prescription (.erislens)")));
-        panel.setMessage(Some(ns_string!("Select an .erislens or .json optical lens prescription file.")));
+        panel.setTitle(Some(ns_string!("Import Optical Lens Prescription")));
+        panel.setMessage(Some(ns_string!(
+            "Select a Zemax (.zmx), PBRT (.dat), PhotonsToPhotos (.txt), or ErisCamera (.erislens / .json) file."
+        )));
 
         let mut allowed_types = Vec::new();
-        if let Some(eris_ut) = UTType::typeWithFilenameExtension(ns_string!("erislens")) {
-            allowed_types.push(eris_ut);
+        for ext in ["erislens", "zmx", "dat", "txt"] {
+            if let Some(ut) = UTType::typeWithFilenameExtension(&NSString::from_str(ext)) {
+                allowed_types.push(ut);
+            }
         }
         let json_ut: &UTType = unsafe { UTTypeJSON };
+        let plain_ut: &UTType = unsafe { UTTypePlainText };
         let mut refs: Vec<&UTType> = allowed_types.iter().map(|t| &**t).collect();
         refs.push(json_ut);
+        refs.push(plain_ut);
         let arr = NSArray::from_slice(&refs);
         unsafe {
             let _: () = msg_send![&*panel, setAllowedContentTypes: &*arr];
@@ -1686,6 +2018,12 @@ impl AppController {
                 self.render_and_sync();
                 self.sync_lens_editor_if_open();
                 self.sync_lens_3d_viewer_if_open();
+                self.sync_lens_picker_if_open(true, false);
+                if let Some(p) = self.lens_picker.get()
+                    && p.is_visible()
+                {
+                    p.set_filter(LensPickerFilter::Custom);
+                }
             }
             Err(err) => {
                 self.show_error_alert("Could Not Import Lens", &err);

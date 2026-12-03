@@ -5,6 +5,7 @@
 pub mod controls;
 pub mod inspector;
 pub mod lens_editor;
+pub mod lens_picker;
 pub mod lens_viewer_3d;
 pub mod state;
 pub mod toolbar;

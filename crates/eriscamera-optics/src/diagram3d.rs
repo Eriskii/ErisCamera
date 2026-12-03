@@ -1330,6 +1330,10 @@ fn is_aspheric(kind: SurfaceKind) -> bool {
 fn glass_base_rgb(g: &Glass) -> [u8; 3] {
     if g.n_d < 0.0 {
         [218, 92, 240] // Veselago negative-index metamaterial: vibrant magenta-violet
+    } else if g.is_thoriated() {
+        [244, 210, 54] // Radioactive thoriated optical glass (ThO₂): luminous uranium-amber gold
+    } else if g.is_fluorite_ed() {
+        [98, 238, 198] // Crystalline fluorite / ED crown (CaF₂, N-FK51A): emerald-mint crystal
     } else if g.name == "Liquid Cheddar" {
         [248, 174, 48] // Melted cheddar emulsion: warm cheddar-amber
     } else if g.name == "Melted Mozzarella" {

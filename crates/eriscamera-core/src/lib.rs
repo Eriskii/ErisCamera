@@ -212,7 +212,7 @@ bokeh_quality = "Interactive"
             ModelRegistry::new(dir.join("models")),
             PsfAtlasCache::new(Some(dir.join("psf"))),
         );
-        assert_eq!(engine.lenses().len(), 5);
+        assert_eq!(engine.lenses().len(), 17);
 
         let mut session = engine.load_studio_sample_session(320, 214).unwrap();
         assert!(session.is_studio_sample);
@@ -382,10 +382,10 @@ bokeh_quality = "Interactive"
         )
         .with_custom_lenses_dir(custom_dir.clone());
 
-        assert_eq!(engine.lenses().len(), 5);
+        assert_eq!(engine.lenses().len(), 17);
         assert_eq!(engine.exotic_lenses().len(), 9);
         assert_eq!(engine.custom_lenses().len(), 0);
-        assert_eq!(engine.all_lenses().len(), 14);
+        assert_eq!(engine.all_lenses().len(), 26);
 
         // Create and save a custom experimental lens.
         let mut custom = einstein_grav_50();
@@ -398,7 +398,7 @@ bokeh_quality = "Interactive"
         let saved_path = engine.save_custom_lens(custom.clone()).expect("save custom lens");
         assert!(saved_path.exists());
         assert_eq!(engine.custom_lenses().len(), 1);
-        assert_eq!(engine.all_lenses().len(), 15);
+        assert_eq!(engine.all_lenses().len(), 27);
         assert_eq!(engine.find_any_lens("lab-gravity-custom").unwrap().short_name, "GRAV CUSTOM");
 
         // Verify custom lenses auto-load cleanly on a fresh engine instance pointing to custom_dir!

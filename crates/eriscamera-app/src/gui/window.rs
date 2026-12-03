@@ -429,6 +429,21 @@ fn install_main_menu(
         let w = Rc::downgrade(ctrl);
         add_item(
             &lens_menu,
+            "Browse Visual Lens Library…",
+            "k",
+            NSEventModifierFlags::Command,
+            Box::new(move || {
+                if let Some(c) = w.upgrade() {
+                    c.handle_ui_action(UiAction::OpenLensPicker);
+                }
+            }),
+        );
+    }
+    lens_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    {
+        let w = Rc::downgrade(ctrl);
+        add_item(
+            &lens_menu,
             "Original / Native Capture",
             "",
             NSEventModifierFlags::empty(),
@@ -489,7 +504,7 @@ fn install_main_menu(
         let w = Rc::downgrade(ctrl);
         add_item(
             &lens_menu,
-            "Import Lens (.erislens)…",
+            "Import Lens (.zmx / .dat / .erislens)…",
             "i",
             NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
             Box::new(move || {

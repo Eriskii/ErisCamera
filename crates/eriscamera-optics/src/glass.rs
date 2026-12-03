@@ -152,6 +152,44 @@ impl Glass {
         Self::with_partial_dispersion("N-SF57", 1.84666, 23.78, 0.6204)
     }
 
+    /// Radioactive thorium-doped lanthanum crown (`ThO₂`-LaK, Kodak EK-33 / Ohara LaK8 family;
+    /// `n_d = 1.7130`, `V_d = 53.9`). Exhibits authentic aged radiation-induced amber F-center
+    /// blue/violet Beer-Lambert absorption with crystal-clear zero-haze imaging.
+    pub fn thoriated_lak() -> Self {
+        Self::with_partial_dispersion("Thoriated LaK (ThO₂)", 1.71300, 53.90, 0.5480)
+    }
+
+    /// Radioactive thorium-oxide heavy lanthanum flint (`ThO₂`-LaSF, classic Aero-Ektar /
+    /// Super-Takumar rear element glass; `n_d = 1.7725`, `V_d = 49.6`). Exhibits strong
+    /// radiation-induced golden-tea color-center blue/violet absorption with zero turbidity.
+    pub fn thoriated_lasf() -> Self {
+        Self::with_partial_dispersion("Thoriated LaSF (ThO₂)", 1.77250, 49.60, 0.5530)
+    }
+
+    /// Crystalline calcium fluorite (`CaF₂`, `n_d = 1.43387`, `V_d = 95.23`, `P_{g,F} = 0.5380`)
+    /// with anomalous partial dispersion for true apochromatic secondary-spectrum correction.
+    pub fn caf2() -> Self {
+        Self::with_partial_dispersion("CaF₂ (Fluorite)", 1.43387, 95.23, 0.5380)
+    }
+
+    /// Schott N-FK51A fluorophosphate extra-low-dispersion (ED/UD) crown (`n_d = 1.48656`,
+    /// `V_d = 84.47`, `P_{g,F} = 0.5352`) for apochromatic lenses and fast telephotos.
+    pub fn n_fk51a() -> Self {
+        Self::with_partial_dispersion("N-FK51A (ED)", 1.48656, 84.47, 0.5352)
+    }
+
+    /// Returns `true` if this glass contains radioactive thorium oxide (`ThO₂`).
+    #[inline]
+    pub fn is_thoriated(&self) -> bool {
+        self.name.contains("Thoriated") || self.name.contains("ThO₂") || self.name.contains("ThO2")
+    }
+
+    /// Returns `true` if this glass is a crystalline fluorite or fluorophosphate ED/UD glass.
+    #[inline]
+    pub fn is_fluorite_ed(&self) -> bool {
+        self.name.contains("CaF₂") || self.name.contains("CaF2") || self.name.contains("FK51") || self.v_d >= 80.0
+    }
+
     /// Clarified liquid cheddar cheese emulsion at ~65°C (`n_d = 1.4620`, `V_d = 46.5`, butterfat-casein matrix).
     pub fn liquid_cheddar() -> Self {
         Self::from_nd_vd("Liquid Cheddar", 1.4620, 46.5)
@@ -187,14 +225,18 @@ impl Glass {
         Self::from_nd_vd("Sub-Unity Plasma (n=0.65)", 0.65, 25.0)
     }
 
-    /// Returns the complete glass catalog: Air, Water, Liquid Cheeses, 12 Schott glasses,
-    /// and 5 exotic lab media (21 entries total).
+    /// Returns the complete glass catalog: Air, Water, Liquid Cheeses, 14 Schott/ED/Fluorite glasses,
+    /// 2 radioactive thoriated glasses, and 5 exotic lab media (25 entries total).
     pub fn catalog() -> Vec<Self> {
         vec![
             Self::air(),
             Self::water(),
             Self::liquid_cheddar(),
             Self::melted_mozzarella(),
+            Self::thoriated_lak(),
+            Self::thoriated_lasf(),
+            Self::caf2(),
+            Self::n_fk51a(),
             Self::n_bk7(),
             Self::n_sk16(),
             Self::n_lak9(),
@@ -315,6 +357,34 @@ impl Glass {
                 scatter_per_mm: 0.095,
                 scatter_angle_rad: 0.064,
                 scatter_tint_rgb: [1.0, 0.95, 0.84],
+            },
+            // Aged radioactive thorium-oxide optical glass: Th-232 alpha/beta decay creates
+            // silicate F-center absorption in violet/blue (440-520 nm) while staying optically
+            // crystal-clear (zero Mie haze) with classic warm amber/tea vintage transmission.
+            "Thoriated LaK (ThO₂)" => MaterialOptics {
+                absorption_per_mm: [0.068, 0.036, 0.015, 0.0055, 0.0020, 0.0012, 0.0010],
+                scatter_per_mm: 0.0,
+                scatter_angle_rad: 0.0,
+                scatter_tint_rgb: [1.0, 0.78, 0.25],
+            },
+            "Thoriated LaSF (ThO₂)" => MaterialOptics {
+                absorption_per_mm: [0.095, 0.052, 0.022, 0.0075, 0.0025, 0.0015, 0.0012],
+                scatter_per_mm: 0.0,
+                scatter_angle_rad: 0.0,
+                scatter_tint_rgb: [1.0, 0.72, 0.18],
+            },
+            // Ultra-pure crystalline fluorite & fluorophosphate ED glass.
+            "CaF₂ (Fluorite)" => MaterialOptics {
+                absorption_per_mm: [0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001],
+                scatter_per_mm: 0.0,
+                scatter_angle_rad: 0.0,
+                scatter_tint_rgb: [1.0, 1.0, 1.0],
+            },
+            "N-FK51A (ED)" => MaterialOptics {
+                absorption_per_mm: [0.0003, 0.0002, 0.0002, 0.0002, 0.0002, 0.0002, 0.0002],
+                scatter_per_mm: 0.0,
+                scatter_angle_rad: 0.0,
+                scatter_tint_rgb: [1.0, 1.0, 1.0],
             },
             // Schott borosilicate & dense crowns (ultra-clear optical glass).
             "N-BK7" | "N-SK16" | "N-LAK9" | "N-BAF10" => MaterialOptics {
@@ -448,7 +518,7 @@ mod tests {
     #[test]
     fn custom_and_exotic_glasses_behave_physically_without_singularities() {
         let catalog = Glass::catalog();
-        assert_eq!(catalog.len(), 21);
+        assert_eq!(catalog.len(), 25);
         assert!(catalog[0].is_air());
         assert_eq!(catalog[1], Glass::water());
         assert_eq!(catalog[2], Glass::liquid_cheddar());

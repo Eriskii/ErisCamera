@@ -82,6 +82,7 @@ pub enum UiAction {
     SetViewMode(ViewMode),
     ToggleAdvancedMode,
     SetAdvancedMode(bool),
+    OpenLensPicker,
     OpenLensEditor,
     OpenLens3dViewer,
     ImportLens,
@@ -168,9 +169,10 @@ pub struct InspectorPanel {
     advanced_height: f64,
     last_advanced_mode: Cell<bool>,
 
-    // Section 1: Lens grid
+    // Section 1: Lens grid + Visual Lens Library trigger
     exif_label: Retained<NSTextField>,
     lens_cards: Vec<(Option<String>, Retained<LensCardView>)>,
+    browse_lenses_btn: Retained<NSButton>,
 
     // Section 2: Aperture & focus
     aperture_value_label: Retained<NSTextField>,
@@ -341,7 +343,21 @@ impl InspectorPanel {
             lens_cards.push((owned_id, card));
         }
 
-        y += 3.0 * card_h + 2.0 * card_gap + 14.0;
+        y += 3.0 * card_h + 2.0 * card_gap + 10.0;
+        let (browse_lenses_btn, browse_act) = {
+            let cb = Rc::clone(&on_action);
+            make_push_button(
+                mtm,
+                CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, 26.0)),
+                "Browse Visual Lens Library… (⌘K)",
+                NSControlSize::Regular,
+                move || cb(UiAction::OpenLensPicker),
+            )
+        };
+        actions.push(browse_act);
+        doc.addSubview(&browse_lenses_btn);
+
+        y += 36.0;
         doc.addSubview(&make_separator(mtm, CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, 1.0))));
         y += 13.0;
 
@@ -1378,6 +1394,7 @@ impl InspectorPanel {
             last_advanced_mode: Cell::new(initial_advanced),
             exif_label,
             lens_cards,
+            browse_lenses_btn,
             aperture_value_label,
             aperture_seg,
             aperture_stops,
@@ -1454,10 +1471,21 @@ impl InspectorPanel {
     pub fn sync(&self, snap: &InspectorSyncState) {
         self.exif_label.setStringValue(&NSString::from_str(&snap.exif_badge));
 
-        // 1. Lens cards.
+        // 1. Lens cards + Visual Lens Library button.
+        let mut matched_quick_card = false;
         for (id, card) in &self.lens_cards {
-            card.set_selected(*id == snap.selected_lens_id);
+            let is_sel = *id == snap.selected_lens_id;
+            if is_sel {
+                matched_quick_card = true;
+            }
+            card.set_selected(is_sel);
         }
+        let browse_title = if !matched_quick_card && let Some(lens) = snap.active_lens.as_ref() {
+            format!("Lens Library · {} (⌘K)", lens.short_name)
+        } else {
+            "Browse Visual Lens Library… (⌘K)".to_string()
+        };
+        self.browse_lenses_btn.setTitle(&NSString::from_str(&browse_title));
 
         // 2. Aperture & Focus.
         let active_lens = snap.active_lens.as_ref();
@@ -1703,10 +1731,10 @@ impl InspectorPanel {
             };
             self.aperture_seg.setSegmentCount(stops.len() as isize);
             for (i, stop) in stops.iter().enumerate() {
-                let lbl = format!("{stop:.1}");
+                let lbl = if *stop < 1.0 { format!("{stop:.2}") } else { format!("{stop:.1}") };
                 self.aperture_seg.setWidth_forSegment(0.0, i as isize);
                 self.aperture_seg.setLabel_forSegment(&NSString::from_str(&lbl), i as isize);
-                self.aperture_seg.setToolTip_forSegment(Some(&NSString::from_str(&format!("f/{stop:.1}"))), i as isize);
+                self.aperture_seg.setToolTip_forSegment(Some(&NSString::from_str(&format_f_stop(*stop))), i as isize);
             }
             *self.aperture_stops.borrow_mut() = stops;
             *self.last_aperture_lens_key.borrow_mut() = Some(key);

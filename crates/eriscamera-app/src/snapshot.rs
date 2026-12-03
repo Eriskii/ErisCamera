@@ -83,16 +83,37 @@ pub fn render_app_snapshot(output: &Path, lens_arg: &str, aperture: Option<f32>)
     }
 }
 
+/// Renders a 2× Retina visual contact sheet of the macOS Visual Lens Picker window, showing
+/// live Metal-rendered previews of the Studio HDR Sample + 2D cutaways + badges + names.
+pub fn render_lens_picker_snapshot(
+    output: &Path,
+    active_lens_id: Option<&str>,
+    filter_name: Option<&str>,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::write_picker_snapshot(output, active_lens_id, filter_name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (output, active_lens_id, filter_name);
+        Err("Visual Lens Picker Retina snapshot requires macOS CoreGraphics".to_string())
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::path::Path;
     use std::ptr;
 
-    use eriscamera_core::{ErisCameraEngine, PhotoSession};
+    use eriscamera_core::{AppConfig, ErisCameraEngine, PhotoSession};
     use eriscamera_depth::{DepthModelVariant, DepthResolution, DistanceMapping, ModelComponent};
-    use eriscamera_image::ToneMapCurve;
-    use eriscamera_optics::render_mini_optics_card_rgba;
-    use eriscamera_render::ViewportTransform;
+    use eriscamera_image::{ColorSpace, ToneMapCurve, linear_to_rgba8_srgb};
+    use eriscamera_optics::{
+        PsfAtlasConfig, SpectralTarget, generate_psf_atlas, render_mini_optics_card_rgba,
+        render_mini_optics_card_rgba_with_bg,
+    };
+    use eriscamera_render::{BokehQuality, OpticalRenderer, RenderParams, ViewMode, ViewportTransform};
     use objc2::AnyThread;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
@@ -109,6 +130,9 @@ mod macos {
 
     use crate::coords::{ViewportGeometry, image_rect_in_viewport, image_uv_to_viewport_pt};
     use crate::gui::inspector::{LENS_GRID_ORDER, format_bench_spec_caption, tier_label};
+    use crate::gui::lens_picker::{
+        LensPickerEntry, LensPickerFilter, PICKER_CUTAWAY_PX_H, PICKER_CUTAWAY_PX_W, filter_picker_entries,
+    };
     use crate::theme::{
         BENCH_BG, CANVAS_BG, RETICLE_ORANGE, Rgba, SIDEBAR_PAD_X, SIDEBAR_WIDTH, SNAP_ACCENT, SNAP_ACCENT_TINT,
         SNAP_CARD_BG, SNAP_CONTROL_BG, SNAP_HAIRLINE, SNAP_HUD_BG, SNAP_SIDEBAR_BG, SNAP_STATUS_READY,
@@ -787,6 +811,316 @@ mod macos {
         let y = rect.origin.y + (rect.size.height - (ascent + descent)) * 0.5 + descent;
         CGContext::set_text_position(Some(ctx), x, y);
         unsafe { line.draw(ctx) };
+    }
+
+    pub fn write_picker_snapshot(
+        output: &Path,
+        active_lens_id: Option<&str>,
+        filter_name: Option<&str>,
+    ) -> Result<(), String> {
+        let mut engine = ErisCameraEngine::new(AppConfig::default());
+        let session = engine.load_studio_sample_session(1200, 800).map_err(|e| e.to_string())?;
+        let mut all_entries = vec![LensPickerEntry::native_bypass()];
+        for l in engine.lenses() {
+            all_entries.push(LensPickerEntry::from_lens(l, false));
+        }
+        for l in engine.exotic_lenses() {
+            all_entries.push(LensPickerEntry::from_lens(l, false));
+        }
+        for l in engine.custom_lenses() {
+            all_entries.push(LensPickerEntry::from_lens(l, true));
+        }
+
+        let filter = match filter_name.unwrap_or("all").to_ascii_lowercase().as_str() {
+            "classic" => LensPickerFilter::Classic,
+            "vintage" => LensPickerFilter::Vintage,
+            "ultrafast" | "ultra-fast" | "fast" => LensPickerFilter::UltraFast,
+            "exotic" | "exoticlab" | "lab" => LensPickerFilter::ExoticLab,
+            "custom" => LensPickerFilter::Custom,
+            _ => LensPickerFilter::All,
+        };
+        let entries: Vec<LensPickerEntry> =
+            filter_picker_entries(&all_entries, filter, "").into_iter().cloned().collect();
+
+        let thumb_img = session.preview_image.resize_fit(300);
+        let tw = thumb_img.width;
+        let th = thumb_img.height;
+        let thumb_depth = session.preview_depth.resize_bilinear(tw, th);
+        let fallback_rgba =
+            linear_to_rgba8_srgb(&thumb_img, session.character.tonemap_curve, session.character.highlight_rolloff);
+
+        let mut renderer = OpticalRenderer::new_headless().ok();
+        if let Some(r) = renderer.as_mut() {
+            let _ = r.upload_photo(99_001, &thumb_img, &thumb_depth);
+        }
+
+        let atlas_cfg = PsfAtlasConfig {
+            kernel_size: 19,
+            num_fields: 4,
+            num_defocus: 5,
+            rays_per_wavelength: 256,
+            spectral_target: SpectralTarget::LinearSrgb,
+            realistic_materials: true,
+        };
+
+        let cols = if entries.len() <= 6 { 3usize } else { 4usize };
+        let rows = entries.len().max(1).div_ceil(cols);
+        let pad = 18.0;
+        let gap = 14.0;
+        let card_w = 294.0;
+        let card_h = 266.0;
+        let top_h = 54.0;
+        let bot_h = 30.0;
+        let sheet_w = pad * 2.0 + cols as f64 * card_w + (cols - 1) as f64 * gap;
+        let sheet_h = top_h + bot_h + pad * 2.0 + rows as f64 * card_h + (rows.saturating_sub(1)) as f64 * gap;
+        let scale = 1.5_f64;
+
+        let to_rect = |x: f64, top_y: f64, w: f64, h: f64| -> CGRect {
+            CGRect::new(CGPoint::new(x, sheet_h - top_y - h), CGSize::new(w, h))
+        };
+
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+            .ok_or_else(|| "failed to create sRGB color space".to_string())?;
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                ptr::null_mut(),
+                (sheet_w * scale).round() as usize,
+                (sheet_h * scale).round() as usize,
+                8,
+                0,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .ok_or_else(|| "failed to allocate picker snapshot bitmap context".to_string())?;
+        CGContext::scale_ctm(Some(&ctx), scale, scale);
+
+        // Window backdrop + top toolbar + bottom status bar.
+        fill_rect(&ctx, to_rect(0.0, 0.0, sheet_w, sheet_h), SNAP_SIDEBAR_BG);
+        fill_rect(&ctx, to_rect(0.0, 0.0, sheet_w, top_h), SNAP_TOOLBAR_BG);
+        fill_rect(&ctx, to_rect(0.0, top_h, sheet_w, 1.0), SNAP_HAIRLINE);
+        fill_rect(&ctx, to_rect(0.0, sheet_h - bot_h, sheet_w, 1.0), SNAP_HAIRLINE);
+        fill_rect(&ctx, to_rect(0.0, sheet_h - bot_h + 1.0, sheet_w, bot_h - 1.0), SNAP_TOOLBAR_BG);
+
+        // Top bar filter tabs + search pill + buttons.
+        let tab_labels: Vec<&str> = LensPickerFilter::ALL.iter().map(|f| f.label()).collect();
+        let tab_w = 408.0;
+        let tab_track = to_rect(pad, 14.0, tab_w, 26.0);
+        fill_rounded(&ctx, tab_track, 6.0, SNAP_CONTROL_BG);
+        stroke_rounded(&ctx, tab_track, 6.0, 0.75, SNAP_HAIRLINE);
+        let seg_w = tab_w / tab_labels.len() as f64;
+        for (i, lbl) in tab_labels.iter().enumerate() {
+            let sx = pad + i as f64 * seg_w;
+            let is_sel = i as isize == filter.index();
+            if is_sel {
+                fill_rounded(&ctx, to_rect(sx + 1.5, 15.5, seg_w - 3.0, 23.0), 4.5, [1.0, 1.0, 1.0, 0.20]);
+            }
+            draw_text(
+                &ctx,
+                lbl,
+                &font_ui(11.0, if is_sel { weight_semibold() } else { weight_regular() }),
+                if is_sel { WHITE } else { SNAP_TEXT_SECONDARY },
+                to_rect(sx, 14.0, seg_w, 26.0),
+                Align::Center,
+            );
+        }
+
+        let lab_btn_w = 90.0;
+        let imp_btn_w = 148.0;
+        let lab_x = sheet_w - pad - lab_btn_w;
+        let imp_x = lab_x - 8.0 - imp_btn_w;
+        let search_x = pad + tab_w + 12.0;
+        let search_w = (imp_x - 12.0 - search_x).max(120.0);
+        let search_r = to_rect(search_x, 15.0, search_w, 24.0);
+        fill_rounded(&ctx, search_r, 12.0, SNAP_CONTROL_BG);
+        stroke_rounded(&ctx, search_r, 12.0, 0.75, SNAP_HAIRLINE);
+        draw_text(
+            &ctx,
+            "Search lenses, thorium, cheese, f/0.7…",
+            &font_ui(11.0, weight_regular()),
+            SNAP_TEXT_TERTIARY,
+            to_rect(search_x + 12.0, 15.0, search_w - 20.0, 24.0),
+            Align::Left,
+        );
+        draw_push_button(&ctx, to_rect(imp_x, 15.0, imp_btn_w, 24.0), "Import .zmx / .dat…");
+        draw_push_button(&ctx, to_rect(lab_x, 15.0, lab_btn_w, 24.0), "Lens Lab…");
+
+        // Render cards!
+        for (idx, entry) in entries.iter().enumerate() {
+            let col = idx % cols;
+            let row = idx / cols;
+            let cx = pad + col as f64 * (card_w + gap);
+            let cy = top_h + pad + row as f64 * (card_h + gap);
+            let is_sel = active_lens_id.map(str::to_string) == entry.lens_id;
+
+            let card_r = to_rect(cx, cy, card_w, card_h);
+            fill_rounded(&ctx, card_r, 11.0, if is_sel { SNAP_ACCENT_TINT } else { SNAP_CARD_BG });
+            stroke_rounded(
+                &ctx,
+                card_r,
+                11.0,
+                if is_sel { 2.0 } else { 1.0 },
+                if is_sel { SNAP_ACCENT } else { SNAP_HAIRLINE },
+            );
+
+            let inner_pad = 10.0;
+            let inner_w = card_w - 2.0 * inner_pad;
+
+            // 1. Live photo preview through this lens.
+            let prev_r = to_rect(cx + inner_pad, cy + inner_pad, inner_w, 136.0);
+            fill_rounded(&ctx, prev_r, 7.0, CANVAS_BG);
+            let preview_rgba = if let Some(lens) = &entry.lens {
+                if let Some(r) = renderer.as_mut() {
+                    let f_stop = lens.max_aperture as f32;
+                    let atlas = generate_psf_atlas(lens, f64::from(f_stop), 1.25, &atlas_cfg);
+                    if r.upload_psf_atlas(&atlas).is_ok() {
+                        let mut p = RenderParams::for_lens(lens, 1.25, f_stop, 50.0);
+                        p.realistic_materials = true;
+                        p.output_color_space = ColorSpace::LinearSrgb;
+                        p.character.bokeh_quality = BokehQuality::Interactive;
+                        r.render_readback(&p).map(|o| o.srgb_rgba8).unwrap_or_else(|_| fallback_rgba.clone())
+                    } else {
+                        fallback_rgba.clone()
+                    }
+                } else {
+                    fallback_rgba.clone()
+                }
+            } else if let Some(r) = renderer.as_mut() {
+                let p = RenderParams {
+                    view_mode: ViewMode::Bypass,
+                    output_color_space: ColorSpace::LinearSrgb,
+                    ..RenderParams::default()
+                };
+                r.render_readback(&p).map(|o| o.srgb_rgba8).unwrap_or_else(|_| fallback_rgba.clone())
+            } else {
+                fallback_rgba.clone()
+            };
+
+            if let Some(cg_img) = rgba_to_cgimage(&preview_rgba, tw, th) {
+                CGContext::save_g_state(Some(&ctx));
+                let clip_path = rounded_rect_path(prev_r, 7.0);
+                CGContext::add_path(Some(&ctx), Some(&clip_path));
+                CGContext::clip(Some(&ctx));
+                // Aspect-fill into preview rect
+                let img_aspect = tw as f64 / th.max(1) as f64;
+                let dst_aspect = prev_r.size.width / prev_r.size.height;
+                let draw_r = if img_aspect > dst_aspect {
+                    let dw = prev_r.size.height * img_aspect;
+                    CGRect::new(
+                        CGPoint::new(prev_r.origin.x - (dw - prev_r.size.width) * 0.5, prev_r.origin.y),
+                        CGSize::new(dw, prev_r.size.height),
+                    )
+                } else {
+                    let dh = prev_r.size.width / img_aspect;
+                    CGRect::new(
+                        CGPoint::new(prev_r.origin.x, prev_r.origin.y - (dh - prev_r.size.height) * 0.5),
+                        CGSize::new(prev_r.size.width, dh),
+                    )
+                };
+                CGContext::draw_image(Some(&ctx), draw_r, Some(&cg_img));
+                CGContext::restore_g_state(Some(&ctx));
+            }
+            stroke_rounded(&ctx, prev_r, 7.0, 0.75, [1.0, 1.0, 1.0, 0.12]);
+
+            // Top-right badge pill
+            if let Some(badge) = &entry.badge {
+                let bw = ((badge.chars().count() as f64) * 6.8 + 14.0).clamp(48.0, 96.0);
+                let br = to_rect(cx + inner_pad + inner_w - bw - 6.0, cy + inner_pad + 6.0, bw, 18.0);
+                fill_rounded(&ctx, br, 5.0, entry.badge_rgba);
+                stroke_rounded(&ctx, br, 5.0, 0.5, [1.0, 1.0, 1.0, 0.26]);
+                draw_text(&ctx, badge, &font_ui(9.5, weight_semibold()), WHITE, br, Align::Center);
+            }
+
+            // 2. 2D optical cutaway strip
+            let cut_top = cy + inner_pad + 136.0 + 6.0;
+            let cut_r = to_rect(cx + inner_pad, cut_top, inner_w, 60.0);
+            fill_rounded(&ctx, cut_r, 6.0, BENCH_BG);
+            if let Some(lens) = &entry.lens {
+                let cut_rgba = render_mini_optics_card_rgba_with_bg(
+                    lens,
+                    lens.max_aperture,
+                    PICKER_CUTAWAY_PX_W,
+                    PICKER_CUTAWAY_PX_H,
+                    [14, 17, 23, 255],
+                );
+                if let Some(cg_cut) = rgba_to_cgimage(&cut_rgba, PICKER_CUTAWAY_PX_W, PICKER_CUTAWAY_PX_H) {
+                    CGContext::save_g_state(Some(&ctx));
+                    let clip_path = rounded_rect_path(cut_r, 6.0);
+                    CGContext::add_path(Some(&ctx), Some(&clip_path));
+                    CGContext::clip(Some(&ctx));
+                    CGContext::draw_image(Some(&ctx), cut_r, Some(&cg_cut));
+                    CGContext::restore_g_state(Some(&ctx));
+                }
+            } else {
+                draw_text(
+                    &ctx,
+                    "Original Capture · No Optical Stack",
+                    &font_ui(10.2, weight_medium()),
+                    SNAP_TEXT_TERTIARY,
+                    cut_r,
+                    Align::Center,
+                );
+            }
+            stroke_rounded(&ctx, cut_r, 6.0, 0.75, [1.0, 1.0, 1.0, 0.08]);
+
+            // 3. Name + Specs + Character Note
+            let ty = cut_top + 60.0 + 7.0;
+            draw_text(
+                &ctx,
+                &entry.title,
+                &font_ui(12.2, weight_semibold()),
+                SNAP_TEXT_PRIMARY,
+                to_rect(cx + inner_pad, ty, inner_w, 16.0),
+                Align::Left,
+            );
+            draw_text(
+                &ctx,
+                &entry.specs_line,
+                &font_digits(10.4, weight_medium()),
+                SNAP_TEXT_SECONDARY,
+                to_rect(cx + inner_pad, ty + 17.0, inner_w, 14.0),
+                Align::Left,
+            );
+            let short_note: String = entry.note_line.chars().take(46).collect();
+            draw_text(
+                &ctx,
+                &short_note,
+                &font_ui(9.8, weight_regular()),
+                SNAP_TEXT_TERTIARY,
+                to_rect(cx + inner_pad, ty + 32.0, inner_w, 13.0),
+                Align::Left,
+            );
+        }
+
+        draw_text(
+            &ctx,
+            &format!("Showing {} lenses · Live Metal previews + 2D optical cutaways", entries.len()),
+            &font_digits(11.0, weight_regular()),
+            SNAP_TEXT_SECONDARY,
+            to_rect(pad, sheet_h - bot_h + 6.0, sheet_w - 2.0 * pad, 18.0),
+            Align::Left,
+        );
+
+        if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        let image = CGBitmapContextCreateImage(Some(&ctx))
+            .ok_or_else(|| "failed to finalize picker snapshot CGImage".to_string())?;
+        let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
+        let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }
+            .ok_or_else(|| "failed to encode picker snapshot PNG".to_string())?;
+        if png.writeToFile_atomically(&NSString::from_str(&output.to_string_lossy()), true) {
+            println!(
+                "Wrote Visual Lens Picker snapshot ({} lenses, {}×{} px) -> {}",
+                entries.len(),
+                (sheet_w * scale).round() as u32,
+                (sheet_h * scale).round() as u32,
+                output.display()
+            );
+            Ok(())
+        } else {
+            Err(format!("failed to write picker snapshot PNG to {}", output.display()))
+        }
     }
 }
 

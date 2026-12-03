@@ -183,10 +183,11 @@ impl ErisCameraEngine {
         Ok(path)
     }
 
-    /// Imports an external `.erislens` (or bare JSON) file, persists it into [`Self::custom_lenses_dir`],
-    /// and adds it to the in-memory custom lens library.
+    /// Imports an external optical lens file (`.zmx`, `.dat`, `.txt`, `.erislens`, or `.json`),
+    /// persists it as `.erislens` inside [`Self::custom_lenses_dir`], and adds it to the in-memory
+    /// custom lens library.
     pub fn import_lens_file(&mut self, path: &Path) -> Result<LensPrescription, CoreError> {
-        let lens = LensPrescription::load_erislens(path)?;
+        let lens = eriscamera_optics::import_lens_from_path(path)?;
         self.save_custom_lens(lens.clone())?;
         Ok(lens)
     }

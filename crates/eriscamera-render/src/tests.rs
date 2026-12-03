@@ -1572,3 +1572,87 @@ fn ergolux_coulomblux_and_fromagelux_render_sharp_images_on_metal() {
         );
     }
 }
+
+#[test]
+fn thoriated_and_new_real_lenses_render_on_metal() {
+    use eriscamera_optics::{
+        apo_lanthar_50, kodak_aero_ektar_178, leica_noctilux_50, petzval_85, super_takumar_50, trioplan_100,
+        zeiss_planar_50_f07,
+    };
+
+    let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
+    let (w, h) = (480u32, 320u32);
+    let photo = generate_studio_sample_photo(w, h);
+    let mut depth_est = StudioSceneDepthEstimator::new();
+    let depth = depth_est.estimate(&photo.image, &DepthRequest::default()).expect("estimate studio depth");
+    renderer.upload_photo(606, &photo.image, &depth).expect("upload studio photo");
+
+    let cfg_real = PsfAtlasConfig {
+        kernel_size: 25,
+        num_fields: 5,
+        num_defocus: 5,
+        rays_per_wavelength: 512,
+        spectral_target: SpectralTarget::LinearDisplayP3,
+        realistic_materials: true,
+    };
+    let cfg_ideal = PsfAtlasConfig { realistic_materials: false, ..cfg_real.clone() };
+
+    let card_mean_rgb = |im: &LinearRgbImage| -> [f64; 3] {
+        let mut s = [0.0_f64; 3];
+        let mut n = 0usize;
+        for y in (h * 46 / 100)..(h * 64 / 100) {
+            for x in (w * 67 / 100)..(w * 79 / 100) {
+                let px = im.get(x, y);
+                s[0] += f64::from(px[0]);
+                s[1] += f64::from(px[1]);
+                s[2] += f64::from(px[2]);
+                n += 1;
+            }
+        }
+        let inv = 1.0 / n.max(1) as f64;
+        [s[0] * inv, s[1] * inv, s[2] * inv]
+    };
+
+    // 1. Radioactive thoriated Aero-Ektar & Super-Takumar: strong authentic amber tint (R >> B)
+    //    with crisp zero-haze focus in realistic mode, UV-cured neutral in ideal mode!
+    for (lens, min_rb) in [(kodak_aero_ektar_178(), 2.5_f64), (super_takumar_50(), 1.7_f64)] {
+        let f_stop = lens.max_aperture as f32;
+        let atlas_real = generate_psf_atlas(&lens, f64::from(f_stop), 1.25, &cfg_real);
+        assert_eq!(atlas_real.material_haze, 0.0, "{} must have zero haze", lens.id);
+        renderer.upload_psf_atlas(&atlas_real).expect("upload thoriated real atlas");
+        let mut p_real = RenderParams::for_lens(&lens, 1.25, f_stop, 50.0);
+        p_real.realistic_materials = true;
+        p_real.output_color_space = ColorSpace::LinearSrgb;
+        let out_real = renderer.render_readback(&p_real).expect("render thoriated realistic");
+        assert_finite_output(&out_real, w, h);
+        let rgb_real = card_mean_rgb(&out_real.linear);
+
+        let atlas_ideal = generate_psf_atlas(&lens, f64::from(f_stop), 1.25, &cfg_ideal);
+        renderer.upload_psf_atlas(&atlas_ideal).expect("upload thoriated ideal atlas");
+        let mut p_ideal = RenderParams::for_lens(&lens, 1.25, f_stop, 50.0);
+        p_ideal.realistic_materials = false;
+        p_ideal.output_color_space = ColorSpace::LinearSrgb;
+        let out_ideal = renderer.render_readback(&p_ideal).expect("render thoriated ideal");
+        let rgb_ideal = card_mean_rgb(&out_ideal.linear);
+
+        let rb_real = rgb_real[0] / rgb_real[2].max(1e-6);
+        let rb_ideal = rgb_ideal[0] / rgb_ideal[2].max(1e-6);
+        eprintln!(
+            "{} GPU card RGB: real={rgb_real:?} (R/B={rb_real:.2}) vs ideal={rgb_ideal:?} (R/B={rb_ideal:.2})",
+            lens.id
+        );
+        assert!(rb_real >= min_rb, "{} realistic R/B={rb_real:.2} < {min_rb:.2}", lens.id);
+        assert!((rb_ideal - 1.0).abs() < 0.15, "{} ideal R/B={rb_ideal:.2} should be neutral", lens.id);
+    }
+
+    // 2. Signature new real lenses render cleanly on Metal wide open.
+    for lens in [zeiss_planar_50_f07(), leica_noctilux_50(), trioplan_100(), petzval_85(), apo_lanthar_50()] {
+        let f_stop = lens.max_aperture as f32;
+        let atlas = generate_psf_atlas(&lens, f64::from(f_stop), 1.25, &cfg_real);
+        renderer.upload_psf_atlas(&atlas).expect("upload lens atlas");
+        let mut p = RenderParams::for_lens(&lens, 1.25, f_stop, 50.0);
+        p.output_color_space = ColorSpace::LinearSrgb;
+        let out = renderer.render_readback(&p).expect("render new real lens");
+        assert_finite_output(&out, w, h);
+    }
+}

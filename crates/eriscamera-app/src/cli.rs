@@ -144,6 +144,29 @@ pub enum Command {
         /// Shooting aperture f-number (defaults to the lens's widest aperture).
         #[arg(long)]
         aperture: Option<f32>,
+
+        /// Render the Visual Lens Picker gallery contact sheet instead of the main window.
+        #[arg(long)]
+        picker: bool,
+
+        /// Category filter when `--picker` is set (`all`, `classic`, `vintage`, `ultrafast`, `exotic`, `custom`).
+        #[arg(long)]
+        filter: Option<String>,
+    },
+
+    /// Import and inspect a Zemax (`.zmx`), PBRT (`.dat`), PhotonsToPhotos (`.txt`), or `.erislens` lens file.
+    #[command(name = "import-lens")]
+    ImportLens {
+        /// Path to the `.zmx`, `.dat`, `.txt`, `.erislens`, or `.json` prescription file.
+        file: PathBuf,
+
+        /// Save the imported prescription directly into ErisCamera's custom lens library.
+        #[arg(long)]
+        save: bool,
+
+        /// Optional output path to export the converted `.erislens` JSON file.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -541,8 +564,51 @@ pub fn run_command(command: Command) -> Result<(), String> {
             Ok(())
         }
         Command::Models(args) => cmd_models(args),
-        Command::Snapshot { output, lens, aperture } => crate::snapshot::render_app_snapshot(&output, &lens, aperture),
+        Command::Snapshot { output, lens, aperture, picker, filter } => {
+            if picker {
+                let active = if lens.eq_ignore_ascii_case("bypass") || lens.eq_ignore_ascii_case("none") {
+                    None
+                } else {
+                    Some(lens.as_str())
+                };
+                crate::snapshot::render_lens_picker_snapshot(&output, active, filter.as_deref())
+            } else {
+                crate::snapshot::render_app_snapshot(&output, &lens, aperture)
+            }
+        }
+        Command::ImportLens { file, save, output } => cmd_import_lens(&file, save, output.as_deref()),
     }
+}
+
+fn cmd_import_lens(file: &Path, save: bool, output: Option<&Path>) -> Result<(), String> {
+    let lens = eriscamera_optics::import_lens_from_path(file)
+        .map_err(|e| format!("failed to import lens '{}': {e}", file.display()))?;
+    let p = lens.analyze_paraxial();
+    let mass = estimate_lens_mass(&lens);
+    println!(
+        "Imported '{}' (id: {}) · {}E/{}G · EFL {:.2} mm · BFL {:.2} mm · max f/{:.2} · {}",
+        lens.full_name,
+        lens.id,
+        lens.elements,
+        lens.groups,
+        p.efl_mm,
+        p.bfl_mm,
+        lens.max_aperture,
+        mass.format_compact()
+    );
+    if let Some(out_path) = output {
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        lens.save_erislens(out_path).map_err(|e| format!("failed to export '{}': {e}", out_path.display()))?;
+        println!("Wrote converted .erislens -> {}", out_path.display());
+    }
+    if save {
+        let mut engine = ErisCameraEngine::default();
+        let saved = engine.save_custom_lens(lens).map_err(|e| format!("failed to save to library: {e}"))?;
+        println!("Saved into custom lens library -> {}", saved.display());
+    }
+    Ok(())
 }
 
 /// Resolves a CLI `--lens` string into `Ok(None)` for bypass or `Ok(Some(LensPrescription))`.
@@ -566,22 +632,25 @@ pub fn resolve_lens_arg(lens_arg: &str) -> Result<Option<LensPrescription>, Stri
         return Ok(Some(lens));
     }
 
-    // 2. Check explicit `.erislens` / `.json` file paths.
+    // 2. Check explicit `.zmx` / `.dat` / `.txt` / `.erislens` / `.json` file paths.
     let path = Path::new(trimmed);
     let looks_like_file = path.exists()
         || trimmed.contains('/')
         || trimmed.contains('\\')
-        || path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("erislens") || ext.eq_ignore_ascii_case("json"));
+        || path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("erislens")
+                || ext.eq_ignore_ascii_case("json")
+                || ext.eq_ignore_ascii_case("zmx")
+                || ext.eq_ignore_ascii_case("dat")
+                || ext.eq_ignore_ascii_case("txt")
+        });
     if looks_like_file {
         if !path.is_file() {
             return Err(format!("lens file not found: {}", path.display()));
         }
-        return LensPrescription::load_erislens(path)
+        return eriscamera_optics::import_lens_from_path(path)
             .map(Some)
-            .map_err(|e| format!("failed to load lens file '{}': {e}", path.display()));
+            .map_err(|e| format!("failed to import lens file '{}': {e}", path.display()));
     }
 
     // 3. Check user-saved custom lenses in ErisCamera's library.
@@ -1366,10 +1435,23 @@ mod tests {
         assert!((session.extra_focus_points[1].distance_m - 4.5).abs() < 1e-4);
         assert_eq!(session.perspective_warp_override, Some(-0.65));
 
-        // 3. Exotic catalog lens resolution works for all 9 lab presets (14 total catalog lenses).
+        // 3. Full catalog resolution works across all 17 real + 9 exotic lab presets (26 total).
+        assert_eq!(builtin_lenses().len(), 17);
         assert_eq!(exotic_lenses().len(), 9);
-        assert_eq!(all_catalog_lenses().len(), 14);
+        assert_eq!(all_catalog_lenses().len(), 26);
         for id in [
+            "kodak-aero-ektar-178",
+            "super-takumar-50",
+            "trioplan-100",
+            "petzval-85",
+            "zeiss-sonnar-50",
+            "zeiss-biogon-21",
+            "zeiss-planar-50-f07",
+            "leica-noctilux-50",
+            "noct-nikkor-58",
+            "zeiss-distagon-28",
+            "apo-lanthar-50",
+            "canon-ef-135-f2l",
             "einstein-grav-50",
             "kerr-spin-50",
             "reissner-charged-50",
@@ -1380,9 +1462,15 @@ mod tests {
             "hypercentric-35",
             "veselago-meta-50",
         ] {
-            let resolved = resolve_lens_arg(id).expect("resolve exotic id").expect("not bypass");
+            let resolved = resolve_lens_arg(id).expect("resolve catalog id").expect("not bypass");
             assert_eq!(resolved.id, id);
         }
+        assert_eq!(resolve_lens_arg("aero-ektar").unwrap().unwrap().id, "kodak-aero-ektar-178");
+        assert_eq!(resolve_lens_arg("takumar").unwrap().unwrap().id, "super-takumar-50");
+        assert_eq!(resolve_lens_arg("trioplan").unwrap().unwrap().id, "trioplan-100");
+        assert_eq!(resolve_lens_arg("petzval").unwrap().unwrap().id, "petzval-85");
+        assert_eq!(resolve_lens_arg("nasa-07").unwrap().unwrap().id, "zeiss-planar-50-f07");
+        assert_eq!(resolve_lens_arg("noctilux").unwrap().unwrap().id, "leica-noctilux-50");
         assert_eq!(resolve_lens_arg("blackhole-quad-50").unwrap().unwrap().id, "singulux-50");
         assert_eq!(resolve_lens_arg("kerr").unwrap().unwrap().id, "kerr-spin-50");
         assert_eq!(resolve_lens_arg("reissner").unwrap().unwrap().id, "reissner-charged-50");

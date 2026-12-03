@@ -237,6 +237,12 @@ fn draw_optical_cross_section(
             if g.n_d < 0.0 {
                 // Negative-index Veselago metamaterial: vibrant magenta-violet tint.
                 fill_paint.set_color_rgba8(216, 86, 232, 84);
+            } else if g.is_thoriated() {
+                // Radioactive thoriated optical glass (ThO₂): luminous uranium-amber gold.
+                fill_paint.set_color_rgba8(242, 206, 52, 92);
+            } else if g.is_fluorite_ed() {
+                // Crystalline fluorite / ED crown (CaF₂, N-FK51A): crisp emerald-mint crystal.
+                fill_paint.set_color_rgba8(96, 236, 194, 72);
             } else if g.name == "Liquid Cheddar" {
                 // Rich warm cheddar-amber emulsion tint.
                 fill_paint.set_color_rgba8(248, 174, 48, 92);
@@ -391,6 +397,14 @@ fn draw_optical_cross_section(
     mozzarella_outline_paint.set_color_rgba8(255, 244, 206, 235);
     mozzarella_outline_paint.anti_alias = true;
 
+    let mut thorium_outline_paint = Paint::default();
+    thorium_outline_paint.set_color_rgba8(255, 230, 88, 250);
+    thorium_outline_paint.anti_alias = true;
+
+    let mut fluorite_outline_paint = Paint::default();
+    fluorite_outline_paint.set_color_rgba8(130, 255, 218, 240);
+    fluorite_outline_paint.anti_alias = true;
+
     let mut asph_paint = Paint::default();
     asph_paint.set_color_rgba8(96, 255, 226, 255);
     asph_paint.anti_alias = true;
@@ -406,6 +420,10 @@ fn draw_optical_cross_section(
         {
             let stroke_paint = if s0.glass.n_d < 0.0 {
                 &meta_outline_paint
+            } else if s0.glass.is_thoriated() {
+                &thorium_outline_paint
+            } else if s0.glass.is_fluorite_ed() {
+                &fluorite_outline_paint
             } else if s0.glass.name == "Liquid Cheddar" {
                 &cheddar_outline_paint
             } else if s0.glass.name == "Melted Mozzarella" {

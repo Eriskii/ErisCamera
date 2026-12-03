@@ -89,6 +89,8 @@ impl BannerSpec {
             format!("{}E/{}G · {tag}", lens.elements, lens.groups)
         } else if field_count > 0 {
             format!("{}E/{}G · {}F", lens.elements, lens.groups, field_count)
+        } else if lens.has_thoriated_glass() {
+            format!("{}E/{}G · ThO₂", lens.elements, lens.groups)
         } else {
             format!("{}E/{}G", lens.elements, lens.groups)
         };

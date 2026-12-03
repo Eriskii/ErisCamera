@@ -86,6 +86,34 @@ pub enum PerspectiveMode {
     Hypercentric,
 }
 
+/// High-level catalog browsing category for visual lens pickers and CLI filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LensCategory {
+    /// Classic precision photographic primes (Planar, Summilux, Distagon, Biogon, APO, L-series).
+    Classic,
+    /// Historic character, swirly, bubble-bokeh, and radioactive thoriated glass lenses.
+    Vintage,
+    /// Extreme fast-aperture legends (`f/0.7` to `f/1.2`).
+    UltraFast,
+    /// Experimental Optical Lab presets (black holes, pure cheese, metamaterial, hypercentric).
+    ExoticLab,
+    /// User-created `.erislens` or imported `.zmx` / `.dat` prescriptions.
+    Custom,
+}
+
+impl LensCategory {
+    /// Short UI tab label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Vintage => "Vintage",
+            Self::UltraFast => "Ultra-Fast",
+            Self::ExoticLab => "Exotic Lab",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
 /// Complete physical prescription and metadata for a photographic or experimental lab camera lens.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LensPrescription {
@@ -908,6 +936,89 @@ impl LensPrescription {
     pub fn sensor_z_mm_at_fstop(&self, focus_distance_m: f64, f_stop: f64) -> f64 {
         let p = self.analyze_paraxial();
         p.total_track_mm + self.focus_shift_mm_at_fstop(focus_distance_m, f_stop)
+    }
+
+    /// Returns `true` if any refractive element uses radioactive thoriated optical glass (`ThO₂`).
+    pub fn has_thoriated_glass(&self) -> bool {
+        self.surfaces.iter().any(|s| matches!(s.kind, SurfaceKind::Refract { .. }) && s.glass.is_thoriated())
+    }
+
+    /// Returns `true` if any refractive element uses crystalline fluorite or fluorophosphate ED glass.
+    pub fn has_fluorite_ed(&self) -> bool {
+        self.surfaces.iter().any(|s| matches!(s.kind, SurfaceKind::Refract { .. }) && s.glass.is_fluorite_ed())
+    }
+
+    /// Returns `true` if any refractive element uses liquid dairy/cheese media.
+    pub fn has_cheese_glass(&self) -> bool {
+        self.surfaces.iter().any(|s| {
+            matches!(s.kind, SurfaceKind::Refract { .. })
+                && (s.glass.name == "Liquid Cheddar" || s.glass.name == "Melted Mozzarella")
+        })
+    }
+
+    /// Returns `true` if any refractive surface has non-spherical conic or even-asphere terms.
+    pub fn has_asphere(&self) -> bool {
+        self.surfaces
+            .iter()
+            .any(|s| matches!(s.kind, SurfaceKind::Refract { asphere: Some(a), .. } if !a.is_spherical()))
+    }
+
+    /// Returns `true` if any surface is a general-relativistic black hole optical field.
+    pub fn has_black_holes(&self) -> bool {
+        self.surfaces.iter().any(|s| matches!(s.kind, SurfaceKind::Field(f) if f.kind.is_black_hole()))
+    }
+
+    /// Concise visual highlight badge for UI cards and banners (e.g. `"☢ ThO₂"`, `"APO"`, `"f/0.7"`).
+    pub fn optical_badge(&self) -> Option<&'static str> {
+        if self.has_thoriated_glass() {
+            Some("☢ ThO₂")
+        } else if self.has_cheese_glass() {
+            Some("CHEESE")
+        } else if self.has_black_holes() {
+            if self.surfaces.iter().any(|s| matches!(s.kind, SurfaceKind::Field(f) if f.kind.supports_spin())) {
+                Some("KERR BH")
+            } else if self.surfaces.iter().any(|s| matches!(s.kind, SurfaceKind::Field(f) if f.kind.supports_charge()))
+            {
+                Some("RN BH")
+            } else {
+                Some("GR BH")
+            }
+        } else if self.has_fluorite_ed() {
+            Some("APO / ED")
+        } else if self.max_aperture <= 1.25 {
+            Some("FAST")
+        } else if self.has_asphere() {
+            Some("ASPH")
+        } else {
+            None
+        }
+    }
+
+    /// Infers the catalog browsing category for this prescription.
+    pub fn infer_category(&self, is_custom: bool) -> LensCategory {
+        if is_custom || self.brand.eq_ignore_ascii_case("CUSTOM") || self.brand.eq_ignore_ascii_case("IMPORT") {
+            return LensCategory::Custom;
+        }
+        if self.brand.eq_ignore_ascii_case("LAB") || self.has_black_holes() || self.has_cheese_glass() {
+            return LensCategory::ExoticLab;
+        }
+        if self.has_thoriated_glass()
+            || matches!(
+                self.id.as_str(),
+                "helios-44-2-58"
+                    | "trioplan-100"
+                    | "petzval-85"
+                    | "zeiss-sonnar-50"
+                    | "kodak-aero-ektar-178"
+                    | "super-takumar-50"
+            )
+        {
+            return LensCategory::Vintage;
+        }
+        if self.max_aperture <= 1.25 {
+            return LensCategory::UltraFast;
+        }
+        LensCategory::Classic
     }
 
     /// Scales all radii, thicknesses, semi-diameters, field spatial dimensions, and asphere terms
