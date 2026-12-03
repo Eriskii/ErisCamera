@@ -204,20 +204,57 @@ bokeh_quality = "Interactive"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn make_test_session(engine: &ErisCameraEngine, w: u32, h: u32) -> PhotoSession {
+        let mut img = eriscamera_image::LinearRgbImage::zeros(w, h, eriscamera_image::ColorSpace::LinearSrgb);
+        let mut meters = vec![5.0_f32; (w as usize) * (h as usize)];
+        for y in 0..h {
+            let v = (y as f32 + 0.5) / h as f32;
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / w as f32;
+                img.set(x, y, [0.2 + 0.3 * u, 0.25, 0.2 + 0.3 * v]);
+                let d = if v >= 0.70 {
+                    0.55
+                } else if (0.35..=0.65).contains(&u) && (0.35..=0.65).contains(&v) {
+                    1.20
+                } else {
+                    5.0
+                };
+                meters[(y * w + x) as usize] = d;
+            }
+        }
+        let metadata = eriscamera_image::PhotoMetadata {
+            width: w,
+            height: h,
+            focal_length_mm: Some(50.0),
+            focal_length_35mm_equiv: Some(50.0),
+            f_number: Some(1.4),
+            exposure_time_s: Some(1.0 / 125.0),
+            iso: Some(100),
+            camera_make: None,
+            camera_model: None,
+            lens_model: None,
+            orientation: eriscamera_image::Orientation::Normal,
+            is_raw: false,
+            format_label: "JPEG".to_string(),
+        };
+        let photo = eriscamera_image::DecodedPhoto { image: img, metadata };
+        let depth = DepthMap::from_meters(w, h, meters, w as f32, FocalSource::Exif, "TestDepth", 0.1);
+        PhotoSession::new(next_photo_id(), None, "test.jpg".to_string(), photo, depth, false, &engine.config)
+    }
+
     #[test]
-    fn studio_sample_session_lens_switching_and_focus_rack() {
+    fn photo_session_lens_switching_and_focus_rack() {
         let dir = unique_temp_dir("session");
-        let mut engine = ErisCameraEngine::with_dirs(
+        let engine = ErisCameraEngine::with_dirs(
             AppConfig::default(),
             ModelRegistry::new(dir.join("models")),
             PsfAtlasCache::new(Some(dir.join("psf"))),
         );
         assert_eq!(engine.lenses().len(), 17);
 
-        let mut session = engine.load_studio_sample_session(320, 214).unwrap();
-        assert!(session.is_studio_sample);
+        let mut session = make_test_session(&engine, 320, 214);
         assert!(!session.using_fallback_depth);
-        assert!(session.focus_distance_m > 0.45 && session.focus_distance_m < 0.70);
+        assert!((session.focus_distance_m - 1.20).abs() < 0.05);
         assert_eq!(session.header_title(), "PLANAR 50 · f/1.4");
 
         // Switch to Helios 58 f/2 -> aperture automatically clamps from f/1.4 to f/2.0!
@@ -225,9 +262,9 @@ bokeh_quality = "Interactive"
         assert!((session.f_stop - 2.0).abs() < 1e-4);
         assert_eq!(session.header_title(), "HELIOS 58 · f/2.0");
 
-        // Rack focus onto midground vase & background lights.
-        let vase_m = session.set_focus_uv(0.48, 0.50);
-        assert!((1.10..=1.28).contains(&vase_m), "vase_m={vase_m}");
+        // Rack focus onto foreground (~0.55m) & background (~5.0m).
+        let fg_m = session.set_focus_uv(0.22, 0.80);
+        assert!((0.45..=0.65).contains(&fg_m), "fg_m={fg_m}");
         let bg_m = session.set_focus_uv(0.85, 0.20);
         assert!(bg_m >= 4.5, "bg_m={bg_m}");
 
@@ -243,12 +280,12 @@ bokeh_quality = "Interactive"
     #[test]
     fn multifocus_points_crud_depth_refresh_and_render_params() {
         let dir = unique_temp_dir("multifocus");
-        let mut engine = ErisCameraEngine::with_dirs(
+        let engine = ErisCameraEngine::with_dirs(
             AppConfig::default(),
             ModelRegistry::new(dir.join("models")),
             PsfAtlasCache::new(Some(dir.join("psf"))),
         );
-        let mut session = engine.load_studio_sample_session(320, 214).unwrap();
+        let mut session = make_test_session(&engine, 320, 214);
         assert_eq!(session.all_focus_points().len(), 1);
         assert!(
             session
@@ -259,7 +296,7 @@ bokeh_quality = "Interactive"
 
         // Add background focus point & midground focus point.
         let idx_bg = session.add_focus_point(0.85, 0.20);
-        let idx_mid = session.add_focus_point(0.48, 0.50);
+        let idx_mid = session.add_focus_point(0.50, 0.50);
         assert_eq!(idx_bg, 1);
         assert_eq!(idx_mid, 2);
         assert_eq!(session.all_focus_points().len(), 3);
@@ -272,7 +309,7 @@ bokeh_quality = "Interactive"
         assert!((params.extra_focus_distances_m[0] - session.extra_focus_points[0].distance_m).abs() < 1e-6);
         assert!((params.extra_focus_distances_m[1] - session.extra_focus_points[1].distance_m).abs() < 1e-6);
 
-        // Move focus point 1 onto foreground cup and point 0 onto background.
+        // Move focus point 1 onto foreground and point 0 onto background.
         let moved_fg = session.set_focus_point_uv(1, 0.22, 0.80);
         assert!((0.45..=0.70).contains(&moved_fg));
         let moved_primary = session.set_focus_point_uv(0, 0.85, 0.20);
@@ -315,7 +352,7 @@ bokeh_quality = "Interactive"
             PsfAtlasCache::new(Some(psf_dir.clone())),
         );
         assert!(!engine.config.advanced_mode);
-        let mut session = engine.load_studio_sample_session(320, 214).unwrap();
+        let mut session = make_test_session(&engine, 320, 214);
 
         // Physically constrained by default: f/0.15 clamps to Zeiss Planar's f/1.4.
         session.set_f_stop(0.15);
@@ -464,7 +501,7 @@ bokeh_quality = "Interactive"
         );
         assert!(engine.config.realistic_materials);
 
-        let mut session = engine.load_studio_sample_session(160, 108).unwrap();
+        let mut session = make_test_session(&engine, 160, 108);
         assert!(session.realistic_materials);
         assert!(session.build_render_params(eriscamera_render::BokehQuality::Interactive).realistic_materials);
 

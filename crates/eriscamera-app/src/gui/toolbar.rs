@@ -22,7 +22,6 @@ use crate::theme::{color_accent, sf_symbol_image, weight_medium};
 
 const TOOLBAR_ID: &str = "ErisCameraMainToolbar";
 const ITEM_OPEN: &str = "eriscamera.open";
-const ITEM_SAMPLE: &str = "eriscamera.sample";
 const ITEM_VIEW_MODE: &str = "eriscamera.view_mode";
 const ITEM_LENS_PICKER: &str = "eriscamera.lens_picker";
 const ITEM_LENS_LAB: &str = "eriscamera.lens_lab";
@@ -56,7 +55,6 @@ pub fn view_mode_from_segment(index: isize, saved_split_x: f32) -> Option<ViewMo
 pub struct ToolbarDelegateIvars {
     mtm: OnceCell<MainThreadMarker>,
     open_action: OnceCell<Retained<Action>>,
-    sample_action: OnceCell<Retained<Action>>,
     lens_picker_action: OnceCell<Retained<Action>>,
     lens_lab_action: OnceCell<Retained<Action>>,
     export_action: OnceCell<Retained<Action>>,
@@ -113,25 +111,6 @@ impl ToolbarDelegate {
                     item.setImage(Some(&img));
                 }
                 if let Some(target) = self.ivars().open_action.get() {
-                    let obj: &AnyObject = target;
-                    unsafe {
-                        item.setTarget(Some(obj));
-                        item.setAction(Some(sel!(run:)));
-                    }
-                }
-                Some(item)
-            }
-            ITEM_SAMPLE => {
-                let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), item_identifier);
-                item.setLabel(ns_string!("Sample"));
-                item.setPaletteLabel(ns_string!("Studio HDR Sample"));
-                item.setToolTip(Some(ns_string!("Load Studio HDR Sample (⇧⌘S)")));
-                item.setBordered(true);
-                item.setAutovalidates(false);
-                if let Some(img) = sf_symbol_image("sparkles", 15.0, weight_medium(), "Studio Sample") {
-                    item.setImage(Some(&img));
-                }
-                if let Some(target) = self.ivars().sample_action.get() {
                     let obj: &AnyObject = target;
                     unsafe {
                         item.setTarget(Some(obj));
@@ -265,7 +244,6 @@ impl ToolbarDelegate {
     fn new(
         mtm: MainThreadMarker,
         open_action: Retained<Action>,
-        sample_action: Retained<Action>,
         lens_picker_action: Retained<Action>,
         lens_lab_action: Retained<Action>,
         export_action: Retained<Action>,
@@ -275,7 +253,6 @@ impl ToolbarDelegate {
         let ivars = ToolbarDelegateIvars::default();
         let _ = ivars.mtm.set(mtm);
         let _ = ivars.open_action.set(open_action);
-        let _ = ivars.sample_action.set(sample_action);
         let _ = ivars.lens_picker_action.set(lens_picker_action);
         let _ = ivars.lens_lab_action.set(lens_lab_action);
         let _ = ivars.export_action.set(export_action);
@@ -289,13 +266,12 @@ impl ToolbarDelegate {
 fn default_item_identifiers() -> Retained<NSArray<NSToolbarItemIdentifier>> {
     let flex: &NSToolbarItemIdentifier = unsafe { NSToolbarFlexibleSpaceItemIdentifier };
     let open = NSString::from_str(ITEM_OPEN);
-    let sample = NSString::from_str(ITEM_SAMPLE);
     let view_mode = NSString::from_str(ITEM_VIEW_MODE);
     let lens_picker = NSString::from_str(ITEM_LENS_PICKER);
     let lens_lab = NSString::from_str(ITEM_LENS_LAB);
     let advanced = NSString::from_str(ITEM_ADVANCED);
     let export = NSString::from_str(ITEM_EXPORT);
-    NSArray::from_slice(&[&*open, &*sample, flex, &*view_mode, flex, &*lens_picker, &*lens_lab, &*advanced, &*export])
+    NSArray::from_slice(&[&*open, flex, &*view_mode, flex, &*lens_picker, &*lens_lab, &*advanced, &*export])
 }
 
 /// Owns the live `NSToolbar`, its delegate, and all retained toolbar action targets.
@@ -313,9 +289,6 @@ impl ToolbarController {
     pub fn new(mtm: MainThreadMarker, initial_advanced: bool, on_action: Rc<dyn Fn(UiAction)>) -> Self {
         let cb_open = Rc::clone(&on_action);
         let open_action = Action::new(mtm, move || cb_open(UiAction::OpenPhoto));
-
-        let cb_sample = Rc::clone(&on_action);
-        let sample_action = Action::new(mtm, move || cb_sample(UiAction::LoadStudioSample));
 
         let cb_picker = Rc::clone(&on_action);
         let lens_picker_action = Action::new(mtm, move || cb_picker(UiAction::OpenLensPicker));
@@ -415,7 +388,6 @@ impl ToolbarController {
         let delegate = ToolbarDelegate::new(
             mtm,
             open_action,
-            sample_action,
             lens_picker_action,
             lens_lab_action,
             export_action,

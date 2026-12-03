@@ -4,14 +4,14 @@
 use std::fs;
 use std::path::Path;
 
-use eriscamera_core::{AppConfig, ErisCameraEngine};
+use eriscamera_core::{AppConfig, DepthEngineChoice, ErisCameraEngine};
 use eriscamera_image::linear_to_rgba8_srgb;
 use eriscamera_render::OpticalRenderer;
 
 use crate::cli::resolve_lens_arg;
 
-/// Renders a 2× Retina headless verification snapshot of ErisCamera's native macOS UI.
-pub fn render_app_snapshot(output: &Path, lens_arg: &str, aperture: Option<f32>) -> Result<(), String> {
+/// Renders a 2× Retina headless verification snapshot of ErisCamera's native macOS UI on a real photo.
+pub fn render_app_snapshot(photo: &Path, output: &Path, lens_arg: &str, aperture: Option<f32>) -> Result<(), String> {
     let resolved_lens = resolve_lens_arg(lens_arg)?;
 
     let default_aperture = aperture.or_else(|| resolved_lens.as_ref().map(|l| l.max_aperture as f32)).unwrap_or(1.4);
@@ -22,7 +22,7 @@ pub fn render_app_snapshot(output: &Path, lens_arg: &str, aperture: Option<f32>)
     };
 
     let mut engine = ErisCameraEngine::new(cfg);
-    let mut session = engine.load_studio_sample_session(1200, 800).map_err(|e| e.to_string())?;
+    let mut session = engine.load_photo_session(photo, DepthEngineChoice::Auto).map_err(|e| e.to_string())?;
     match resolved_lens {
         Some(lens) => session.select_lens_prescription(lens),
         None => {
@@ -84,19 +84,20 @@ pub fn render_app_snapshot(output: &Path, lens_arg: &str, aperture: Option<f32>)
 }
 
 /// Renders a 2× Retina visual contact sheet of the macOS Visual Lens Picker window, showing
-/// live Metal-rendered previews of the Studio HDR Sample + 2D cutaways + badges + names.
+/// 2D optical cutaways, badges, names, and (when `photo` is provided) live Metal previews.
 pub fn render_lens_picker_snapshot(
+    photo: Option<&Path>,
     output: &Path,
     active_lens_id: Option<&str>,
     filter_name: Option<&str>,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        macos::write_picker_snapshot(output, active_lens_id, filter_name)
+        macos::write_picker_snapshot(photo, output, active_lens_id, filter_name)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (output, active_lens_id, filter_name);
+        let _ = (photo, output, active_lens_id, filter_name);
         Err("Visual Lens Picker Retina snapshot requires macOS CoreGraphics".to_string())
     }
 }
@@ -106,7 +107,7 @@ mod macos {
     use std::path::Path;
     use std::ptr;
 
-    use eriscamera_core::{AppConfig, ErisCameraEngine, PhotoSession};
+    use eriscamera_core::{AppConfig, DepthEngineChoice, ErisCameraEngine, PhotoSession};
     use eriscamera_depth::{DepthModelVariant, DepthResolution, DistanceMapping, ModelComponent};
     use eriscamera_image::{ColorSpace, ToneMapCurve, linear_to_rgba8_srgb};
     use eriscamera_optics::{
@@ -227,7 +228,8 @@ mod macos {
         // Native left-aligned Window Title + Subtitle.
         let title = format_window_title(session.active_lens().as_ref(), session.f_stop);
         let meta = &session.full_photo.metadata;
-        let subtitle = format!("{} · {}×{} · Studio Depth", session.display_name, meta.width, meta.height);
+        let subtitle =
+            format!("{} · {}×{} · {}", session.display_name, meta.width, meta.height, session.full_depth.backend_name);
         draw_text(
             ctx,
             &title,
@@ -814,12 +816,16 @@ mod macos {
     }
 
     pub fn write_picker_snapshot(
+        photo: Option<&Path>,
         output: &Path,
         active_lens_id: Option<&str>,
         filter_name: Option<&str>,
     ) -> Result<(), String> {
         let mut engine = ErisCameraEngine::new(AppConfig::default());
-        let session = engine.load_studio_sample_session(1200, 800).map_err(|e| e.to_string())?;
+        let session = match photo {
+            Some(path) => Some(engine.load_photo_session(path, DepthEngineChoice::Auto).map_err(|e| e.to_string())?),
+            None => None,
+        };
         let mut all_entries = vec![LensPickerEntry::native_bypass()];
         for l in engine.lenses() {
             all_entries.push(LensPickerEntry::from_lens(l, false));
@@ -842,17 +848,23 @@ mod macos {
         let entries: Vec<LensPickerEntry> =
             filter_picker_entries(&all_entries, filter, "").into_iter().cloned().collect();
 
-        let thumb_img = session.preview_image.resize_fit(300);
-        let tw = thumb_img.width;
-        let th = thumb_img.height;
-        let thumb_depth = session.preview_depth.resize_bilinear(tw, th);
-        let fallback_rgba =
-            linear_to_rgba8_srgb(&thumb_img, session.character.tonemap_curve, session.character.highlight_rolloff);
-
-        let mut renderer = OpticalRenderer::new_headless().ok();
-        if let Some(r) = renderer.as_mut() {
-            let _ = r.upload_photo(99_001, &thumb_img, &thumb_depth);
-        }
+        let thumb_ctx = session.as_ref().map(|sess| {
+            let thumb_img = sess.preview_image.resize_fit(300);
+            let tw = thumb_img.width;
+            let th = thumb_img.height;
+            let thumb_depth = sess.preview_depth.resize_bilinear(tw, th);
+            let fallback_rgba =
+                linear_to_rgba8_srgb(&thumb_img, sess.character.tonemap_curve, sess.character.highlight_rolloff);
+            let focus_m = sess.focus_distance_m;
+            let src_focal_mm =
+                sess.full_photo.metadata.effective_35mm_focal().unwrap_or(sess.full_depth.focal_length_35mm_equiv);
+            let mut renderer = OpticalRenderer::new_headless().ok();
+            if let Some(r) = renderer.as_mut() {
+                let _ = r.upload_photo(99_001, &thumb_img, &thumb_depth);
+            }
+            (tw, th, fallback_rgba, focus_m, src_focal_mm, renderer)
+        });
+        let mut thumb_ctx = thumb_ctx;
 
         let atlas_cfg = PsfAtlasConfig {
             kernel_size: 19,
@@ -966,59 +978,70 @@ mod macos {
             let inner_pad = 10.0;
             let inner_w = card_w - 2.0 * inner_pad;
 
-            // 1. Live photo preview through this lens.
+            // 1. Live photo preview through this lens (when `--photo` is provided).
             let prev_r = to_rect(cx + inner_pad, cy + inner_pad, inner_w, 136.0);
             fill_rounded(&ctx, prev_r, 7.0, CANVAS_BG);
-            let preview_rgba = if let Some(lens) = &entry.lens {
-                if let Some(r) = renderer.as_mut() {
-                    let f_stop = lens.max_aperture as f32;
-                    let atlas = generate_psf_atlas(lens, f64::from(f_stop), 1.25, &atlas_cfg);
-                    if r.upload_psf_atlas(&atlas).is_ok() {
-                        let mut p = RenderParams::for_lens(lens, 1.25, f_stop, 50.0);
-                        p.realistic_materials = true;
-                        p.output_color_space = ColorSpace::LinearSrgb;
-                        p.character.bokeh_quality = BokehQuality::Interactive;
-                        r.render_readback(&p).map(|o| o.srgb_rgba8).unwrap_or_else(|_| fallback_rgba.clone())
+            if let Some((tw, th, fallback_rgba, focus_m, src_focal_mm, renderer)) = thumb_ctx.as_mut() {
+                let preview_rgba = if let Some(lens) = &entry.lens {
+                    if let Some(r) = renderer.as_mut() {
+                        let f_stop = lens.max_aperture as f32;
+                        let atlas = generate_psf_atlas(lens, f64::from(f_stop), f64::from(*focus_m), &atlas_cfg);
+                        if r.upload_psf_atlas(&atlas).is_ok() {
+                            let mut p = RenderParams::for_lens(lens, *focus_m, f_stop, *src_focal_mm);
+                            p.realistic_materials = true;
+                            p.output_color_space = ColorSpace::LinearSrgb;
+                            p.character.bokeh_quality = BokehQuality::Interactive;
+                            r.render_readback(&p).map(|o| o.srgb_rgba8).unwrap_or_else(|_| fallback_rgba.clone())
+                        } else {
+                            fallback_rgba.clone()
+                        }
                     } else {
                         fallback_rgba.clone()
                     }
+                } else if let Some(r) = renderer.as_mut() {
+                    let p = RenderParams {
+                        view_mode: ViewMode::Bypass,
+                        output_color_space: ColorSpace::LinearSrgb,
+                        ..RenderParams::default()
+                    };
+                    r.render_readback(&p).map(|o| o.srgb_rgba8).unwrap_or_else(|_| fallback_rgba.clone())
                 } else {
                     fallback_rgba.clone()
-                }
-            } else if let Some(r) = renderer.as_mut() {
-                let p = RenderParams {
-                    view_mode: ViewMode::Bypass,
-                    output_color_space: ColorSpace::LinearSrgb,
-                    ..RenderParams::default()
                 };
-                r.render_readback(&p).map(|o| o.srgb_rgba8).unwrap_or_else(|_| fallback_rgba.clone())
-            } else {
-                fallback_rgba.clone()
-            };
 
-            if let Some(cg_img) = rgba_to_cgimage(&preview_rgba, tw, th) {
-                CGContext::save_g_state(Some(&ctx));
-                let clip_path = rounded_rect_path(prev_r, 7.0);
-                CGContext::add_path(Some(&ctx), Some(&clip_path));
-                CGContext::clip(Some(&ctx));
-                // Aspect-fill into preview rect
-                let img_aspect = tw as f64 / th.max(1) as f64;
-                let dst_aspect = prev_r.size.width / prev_r.size.height;
-                let draw_r = if img_aspect > dst_aspect {
-                    let dw = prev_r.size.height * img_aspect;
-                    CGRect::new(
-                        CGPoint::new(prev_r.origin.x - (dw - prev_r.size.width) * 0.5, prev_r.origin.y),
-                        CGSize::new(dw, prev_r.size.height),
-                    )
-                } else {
-                    let dh = prev_r.size.width / img_aspect;
-                    CGRect::new(
-                        CGPoint::new(prev_r.origin.x, prev_r.origin.y - (dh - prev_r.size.height) * 0.5),
-                        CGSize::new(prev_r.size.width, dh),
-                    )
-                };
-                CGContext::draw_image(Some(&ctx), draw_r, Some(&cg_img));
-                CGContext::restore_g_state(Some(&ctx));
+                if let Some(cg_img) = rgba_to_cgimage(&preview_rgba, *tw, *th) {
+                    CGContext::save_g_state(Some(&ctx));
+                    let clip_path = rounded_rect_path(prev_r, 7.0);
+                    CGContext::add_path(Some(&ctx), Some(&clip_path));
+                    CGContext::clip(Some(&ctx));
+                    // Aspect-fill into preview rect
+                    let img_aspect = *tw as f64 / (*th).max(1) as f64;
+                    let dst_aspect = prev_r.size.width / prev_r.size.height;
+                    let draw_r = if img_aspect > dst_aspect {
+                        let dw = prev_r.size.height * img_aspect;
+                        CGRect::new(
+                            CGPoint::new(prev_r.origin.x - (dw - prev_r.size.width) * 0.5, prev_r.origin.y),
+                            CGSize::new(dw, prev_r.size.height),
+                        )
+                    } else {
+                        let dh = prev_r.size.width / img_aspect;
+                        CGRect::new(
+                            CGPoint::new(prev_r.origin.x, prev_r.origin.y - (dh - prev_r.size.height) * 0.5),
+                            CGSize::new(prev_r.size.width, dh),
+                        )
+                    };
+                    CGContext::draw_image(Some(&ctx), draw_r, Some(&cg_img));
+                    CGContext::restore_g_state(Some(&ctx));
+                }
+            } else {
+                draw_text(
+                    &ctx,
+                    "Open a photo for live Metal preview",
+                    &font_ui(10.5, weight_regular()),
+                    SNAP_TEXT_TERTIARY,
+                    prev_r,
+                    Align::Center,
+                );
             }
             stroke_rounded(&ctx, prev_r, 7.0, 0.75, [1.0, 1.0, 1.0, 0.12]);
 
@@ -1065,9 +1088,16 @@ mod macos {
 
             // 3. Name + Specs + Character Note
             let ty = cut_top + 60.0 + 7.0;
+            let short_title = if entry.title.chars().count() > 35 {
+                let mut t: String = entry.title.chars().take(34).collect();
+                t.push('…');
+                t
+            } else {
+                entry.title.clone()
+            };
             draw_text(
                 &ctx,
-                &entry.title,
+                &short_title,
                 &font_ui(12.2, weight_semibold()),
                 SNAP_TEXT_PRIMARY,
                 to_rect(cx + inner_pad, ty, inner_w, 16.0),
@@ -1081,7 +1111,13 @@ mod macos {
                 to_rect(cx + inner_pad, ty + 17.0, inner_w, 14.0),
                 Align::Left,
             );
-            let short_note: String = entry.note_line.chars().take(46).collect();
+            let short_note = if entry.note_line.chars().count() > 45 {
+                let mut n: String = entry.note_line.chars().take(44).collect();
+                n.push('…');
+                n
+            } else {
+                entry.note_line.clone()
+            };
             draw_text(
                 &ctx,
                 &short_note,
@@ -1139,13 +1175,31 @@ mod tests {
 
     #[test]
     fn snapshot_renders_valid_retina_png_for_lens_and_bypass() {
+        let input_photo = temp_png("input-photo");
+        let img = eriscamera_image::LinearRgbImage::from_pixels(
+            64,
+            48,
+            vec![[0.25, 0.35, 0.50]; 64 * 48],
+            eriscamera_image::ColorSpace::LinearSrgb,
+        );
+        eriscamera_image::export_image(
+            &input_photo,
+            &img,
+            eriscamera_image::ExportFormat::Png8,
+            eriscamera_image::ToneMapCurve::None,
+            0.0,
+            eriscamera_image::ColorSpace::LinearSrgb,
+        )
+        .expect("write temp photo");
+
         for (label, lens, ap) in [("planar", "zeiss-planar-50", Some(1.4)), ("bypass", "bypass", None)] {
             let out = temp_png(label);
-            render_app_snapshot(&out, lens, ap).expect("render snapshot");
+            render_app_snapshot(&input_photo, &out, lens, ap).expect("render snapshot");
             let bytes = fs::read(&out).expect("read snapshot PNG");
             assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
             assert!(bytes.len() > 20_000, "{label} snapshot PNG unexpectedly small: {} bytes", bytes.len());
             let _ = fs::remove_file(&out);
         }
+        let _ = fs::remove_file(&input_photo);
     }
 }

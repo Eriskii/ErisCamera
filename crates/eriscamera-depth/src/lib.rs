@@ -11,7 +11,7 @@ pub mod types;
 #[cfg(target_os = "macos")]
 pub use coreml::CoreMlDepthPro2;
 pub use error::DepthError;
-pub use fallback::{StudioSceneDepthEstimator, SyntheticDepthEstimator};
+pub use fallback::SyntheticDepthEstimator;
 pub use math::{
     FULL_FRAME_DIAGONAL_MM, MAX_DEPTH_M, MIN_DEPTH_M, PreparedFrame, guided_upsample_depth, inverse_depth_to_meters,
     map_depth_for_lens, prepare_letterboxed_tensor, prepare_letterboxed_tensor_f32, resize_plane_bilinear,
@@ -327,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_and_studio_estimators_and_robust_focus_sampling() {
+    fn synthetic_estimator_and_robust_focus_sampling() {
         let mut img = LinearRgbImage::zeros(120, 90, ColorSpace::LinearSrgb);
         for y in 0..90 {
             for x in 0..120 {
@@ -355,18 +355,9 @@ mod tests {
         assert_eq!((resized.width, resized.height), (240, 180));
         assert!((resized.focal_length_35mm_equiv - depth.focal_length_35mm_equiv).abs() < 1e-3);
 
-        // Verify studio scene depth layout: foreground cup (~0.55m), midground vase (~1.18m) & card (~1.28m), bg (~4.5m+).
-        let mut studio = StudioSceneDepthEstimator::new();
-        let studio_depth = studio.estimate(&img, &DepthRequest::default()).unwrap();
-        assert_eq!(studio_depth.focal_source, FocalSource::FallbackDefault);
-        let cup_m = studio_depth.sample_robust_focus_meters(0.22, 0.82);
-        let vase_m = studio_depth.sample_robust_focus_meters(0.48, 0.50);
-        let card_m = studio_depth.sample_robust_focus_meters(0.73, 0.54);
-        let bg_m = studio_depth.sample_robust_focus_meters(0.85, 0.20);
-        assert!((0.45..=0.65).contains(&cup_m), "cup_m={cup_m}");
-        assert!((1.10..=1.28).contains(&vase_m), "vase_m={vase_m}");
-        assert!((1.15..=1.40).contains(&card_m), "card_m={card_m}");
-        assert!(bg_m >= 4.5, "bg_m={bg_m}");
+        // Verify fallback focal source when f_px_hint is omitted.
+        let default_depth = synth.estimate(&img, &DepthRequest::default()).unwrap();
+        assert_eq!(default_depth.focal_source, FocalSource::FallbackDefault);
 
         // Verify `sample_robust_focus_meters` rejects a single outlier spike pixel.
         let mut noisy = DepthMap::from_meters(21, 21, vec![2.0f32; 21 * 21], 100.0, FocalSource::Exif, "Test", 0.1);

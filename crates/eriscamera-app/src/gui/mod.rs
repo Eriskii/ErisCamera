@@ -22,16 +22,14 @@ use crate::gui::window::build_main_window;
 
 /// Launches the native macOS AppKit dark camera-instrument GUI.
 ///
-/// Opens `initial_photo` asynchronously if provided, or starts straight into the interactive
-/// Studio HDR Sample scene with live ray-traced optical bokeh and focus reticle.
+/// Opens `initial_photo` asynchronously if provided, or starts in a clean empty drop-zone state
+/// ready to open any RAW, DNG, HEIC, JPEG, PNG, or TIFF photograph.
 pub fn run(initial_photo: Option<PathBuf>) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or_else(|| "ErisCamera GUI must run on the main thread".to_string())?;
     let ctrl = AppController::new(mtm)?;
     let _session = build_main_window(mtm, &ctrl)?;
 
-    // Always render the interactive Studio HDR Sample first so the window opens instantaneously
-    // with live Metal bokeh; if a photo path was provided, load & estimate depth asynchronously.
-    ctrl.load_studio_sample();
+    ctrl.sync_initial_empty_ui();
     if let Some(photo_path) = initial_photo {
         ctrl.open_photo_async(photo_path);
     }

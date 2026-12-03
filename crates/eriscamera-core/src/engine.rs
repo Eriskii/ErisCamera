@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use eriscamera_depth::{
     DepthEstimator, DepthMap, DepthModelVariant, DepthRequest, DepthResolution, ModelComponent, ModelRegistry,
-    StudioSceneDepthEstimator, SyntheticDepthEstimator,
+    SyntheticDepthEstimator,
 };
 use eriscamera_image::{
-    ColorSpace, DecodeOptions, DecodedPhoto, ExportFormat, LinearRgbImage, PhotoMetadata, ToneMapCurve, export_image,
-    export_rgba8_display, generate_studio_sample_photo, load_photo,
+    ColorSpace, DecodeOptions, ExportFormat, LinearRgbImage, PhotoMetadata, ToneMapCurve, export_image,
+    export_rgba8_display, load_photo,
 };
 use eriscamera_optics::{
     LensPrescription, LensPsfAtlas, OpticsError, PsfAtlasConfig, SpectralTarget, builtin_lenses, exotic_lenses,
@@ -247,7 +247,6 @@ impl ErisCameraEngine {
             depth_choice,
             self.config.depth_model,
             self.config.depth_resolution,
-            false,
         )?;
         let display_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("Untitled Photo").to_string();
 
@@ -255,38 +254,6 @@ impl ErisCameraEngine {
             next_photo_id(),
             Some(path.to_path_buf()),
             display_name,
-            false,
-            photo,
-            depth,
-            using_fallback,
-            &self.config,
-        );
-        if let Some(default_id) = self.config.default_lens_id.as_deref()
-            && let Some(custom) = self.custom_lenses.iter().find(|l| l.id == default_id)
-        {
-            session.select_lens_prescription(custom.clone());
-        }
-        Ok(session)
-    }
-
-    /// Generates the built-in HDR Studio Sample Scene with exact analytic metric depth.
-    pub fn load_studio_sample_session(&mut self, width: u32, height: u32) -> Result<PhotoSession, CoreError> {
-        let photo: DecodedPhoto = generate_studio_sample_photo(width, height);
-        let (depth, using_fallback) = estimate_depth_for_image(
-            &self.registry,
-            &photo.image,
-            &photo.metadata,
-            DepthEngineChoice::StudioSynthetic,
-            self.config.depth_model,
-            self.config.depth_resolution,
-            true,
-        )?;
-
-        let mut session = PhotoSession::new(
-            next_photo_id(),
-            None,
-            "Studio HDR Sample".to_string(),
-            true,
             photo,
             depth,
             using_fallback,
@@ -313,7 +280,6 @@ impl ErisCameraEngine {
             depth_choice,
             self.config.depth_model,
             self.config.depth_resolution,
-            session.is_studio_sample,
         )?;
         session.update_depth(depth, using_fallback);
         Ok(())
@@ -608,7 +574,6 @@ pub fn estimate_depth_for_image(
     choice: DepthEngineChoice,
     preferred_variant: DepthModelVariant,
     resolution: DepthResolution,
-    is_studio_sample: bool,
 ) -> Result<(DepthMap, bool), CoreError> {
     let request = DepthRequest {
         f_px_hint: metadata.focal_length_px(image.width, image.height),
@@ -617,10 +582,6 @@ pub fn estimate_depth_for_image(
     };
 
     match choice {
-        DepthEngineChoice::StudioSynthetic => {
-            let mut est = StudioSceneDepthEstimator::new();
-            Ok((est.estimate(image, &request)?, false))
-        }
         DepthEngineChoice::Synthetic => {
             let mut est = SyntheticDepthEstimator::new();
             Ok((est.estimate(image, &request)?, true))
@@ -630,10 +591,6 @@ pub fn estimate_depth_for_image(
             Ok((depth, false))
         }
         DepthEngineChoice::Auto => {
-            if is_studio_sample {
-                let mut est = StudioSceneDepthEstimator::new();
-                return Ok((est.estimate(image, &request)?, false));
-            }
             if registry.is_installed(ModelComponent::Depth(preferred_variant)) {
                 match run_coreml_depth(registry, preferred_variant, image, &request) {
                     Ok(depth) => return Ok((depth, false)),

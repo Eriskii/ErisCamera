@@ -30,6 +30,40 @@ impl Drop for TempDir {
     }
 }
 
+fn make_hdr_test_photo(width: u32, height: u32) -> DecodedPhoto {
+    let mut img = LinearRgbImage::zeros(width, height, ColorSpace::LinearSrgb);
+    for y in 0..height {
+        let v = (y as f32 + 0.5) / height as f32;
+        for x in 0..width {
+            let u = (x as f32 + 0.5) / width as f32;
+            let mut rgb = [0.02 + 0.35 * u, 0.02 + 0.30 * (1.0 - v), 0.03 + 0.25 * u * v];
+            let dx = u - 0.25;
+            let dy = v - 0.25;
+            let spot = (-((dx * dx + dy * dy) / 0.0025)).exp();
+            rgb[0] += 8.0 * spot;
+            rgb[1] += 4.5 * spot;
+            rgb[2] += 1.2 * spot;
+            img.set(x, y, rgb);
+        }
+    }
+    let metadata = PhotoMetadata {
+        width,
+        height,
+        focal_length_mm: Some(50.0),
+        focal_length_35mm_equiv: Some(50.0),
+        f_number: Some(1.4),
+        exposure_time_s: Some(1.0 / 125.0),
+        iso: Some(100),
+        camera_make: Some("TestCam".to_string()),
+        camera_model: Some("HDR Fixture".to_string()),
+        lens_model: Some("50mm f/1.4".to_string()),
+        orientation: Orientation::Normal,
+        is_raw: true,
+        format_label: "RAW".to_string(),
+    };
+    DecodedPhoto { image: img, metadata }
+}
+
 #[test]
 fn srgb_linear_round_trip_and_monotonicity() {
     assert_eq!(srgb_to_linear_channel(0.0), 0.0);
@@ -139,10 +173,10 @@ fn sdr_highlight_expansion_monotonicity_hue_and_hdr_preservation() {
     assert!((expanded[1] / expanded[0] - 0.60).abs() < 1e-5);
     assert!((expanded[2] / expanded[0] - 0.25).abs() < 1e-5);
 
-    // HDR preservation: float32 TIFF with values > 1.0 or studio sample (is_raw = true) must NOT be expanded.
-    let studio = generate_studio_sample_photo(64, 48);
-    assert!(studio.metadata.is_raw);
-    assert!(studio.image.max_channel_value() > 4.0);
+    // HDR preservation: float32 TIFF with values > 1.0 or RAW photo (is_raw = true) must NOT be expanded.
+    let hdr = make_hdr_test_photo(64, 48);
+    assert!(hdr.metadata.is_raw);
+    assert!(hdr.image.max_channel_value() > 4.0);
 }
 
 #[test]
@@ -465,8 +499,8 @@ fn tonemap_curves_black_bounds_monotonicity_and_hue_stability() {
 }
 
 #[test]
-fn studio_sample_photo_hdr_dynamics_and_rgba8_preview() {
-    let photo = generate_studio_sample_photo(160, 120);
+fn hdr_photo_dynamics_and_rgba8_preview() {
+    let photo = make_hdr_test_photo(160, 120);
     assert_eq!(photo.image.width, 160);
     assert_eq!(photo.image.height, 120);
     assert_eq!(photo.metadata.width, 160);
@@ -577,10 +611,10 @@ fn export_and_reload_round_trip_png8_png16_jpeg_tiff16() {
     assert!(mean_err_jpg < 0.015, "JPEG Q95 mean error too large: {mean_err_jpg}");
     assert!(max_err_jpg < 0.18, "JPEG Q95 max pixel error too large: {max_err_jpg}");
 
-    // Display P3 PNG16 export with AgX tonemapping on HDR studio sample.
-    let studio = generate_studio_sample_photo(64, 48);
-    let p3_png = dir.file("studio_p3.png");
-    export_image(&p3_png, &studio.image, ExportFormat::Png16, ToneMapCurve::AgX, 1.0, ColorSpace::LinearDisplayP3)
+    // Display P3 PNG16 export with AgX tonemapping on HDR test photo.
+    let hdr = make_hdr_test_photo(64, 48);
+    let p3_png = dir.file("hdr_p3.png");
+    export_image(&p3_png, &hdr.image, ExportFormat::Png16, ToneMapCurve::AgX, 1.0, ColorSpace::LinearDisplayP3)
         .expect("export Display P3 png16");
     assert!(fs::metadata(&p3_png).unwrap().len() > 200);
 }
@@ -690,8 +724,8 @@ fn macos_imageio_decodes_png_and_jpeg_accurately_without_flip() {
 #[test]
 fn macos_heic_and_jpeg_display_p3_export_preserves_colors_and_compact_size() {
     let dir = TempDir::new("p3_heic_jpeg");
-    let studio = generate_studio_sample_photo(512, 342);
-    let p3_img = studio.image.to_color_space(ColorSpace::LinearDisplayP3);
+    let hdr = make_hdr_test_photo(512, 342);
+    let p3_img = hdr.image.to_color_space(ColorSpace::LinearDisplayP3);
 
     let heic_path = dir.file("out.heic");
     let jpg_path = dir.file("out.jpg");

@@ -85,7 +85,9 @@ struct UiSyncSnapshot {
     effective_view_mode: ViewMode,
     advanced_mode: bool,
     inspector: InspectorSyncState,
-    hud: ViewportHudState,
+    hud: Option<ViewportHudState>,
+    empty_status: Option<String>,
+    empty_busy: bool,
 }
 
 /// Mutable application state owned exclusively on the AppKit main thread.
@@ -204,27 +206,9 @@ impl AppController {
         self.state.borrow_mut().surface = None;
     }
 
-    /// Loads the built-in Studio HDR Sample scene immediately so live bokeh + reticle appear on launch.
-    pub fn load_studio_sample(&self) {
-        {
-            let mut st = self.state.borrow_mut();
-            st.load_generation = st.load_generation.wrapping_add(1);
-            st.busy_depth = false;
-            st.status_message = None;
-            st.transform = ViewportTransform::default();
-            match st.engine.load_studio_sample_session(1440, 960) {
-                Ok(session) => {
-                    st.session = Some(session);
-                }
-                Err(err) => {
-                    st.status_message = Some(format!("Sample error: {err}"));
-                }
-            }
-        }
-        self.render_and_sync();
-        self.sync_lens_editor_if_open();
-        self.sync_lens_3d_viewer_if_open();
-        self.sync_lens_picker_if_open(false, true);
+    /// Syncs the initial empty-state window chrome, inspector optical bench, and viewport drop zone.
+    pub fn sync_initial_empty_ui(&self) {
+        self.sync_ui_only();
     }
 
     /// Decodes a photograph and computes Apple Depth Pro 2 Core ML (or fallback) depth off the main thread.
@@ -254,11 +238,10 @@ impl AppController {
                     DepthEngineChoice::Auto,
                     config.depth_model,
                     config.depth_resolution,
-                    false,
                 )
                 .map_err(|e| e.to_string())?;
                 let display_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("Untitled Photo").to_string();
-                Ok(PhotoSession::new(photo_id, Some(path), display_name, false, photo, depth, using_fallback, &config))
+                Ok(PhotoSession::new(photo_id, Some(path), display_name, photo, depth, using_fallback, &config))
             })();
 
             on_main_controller(move |ctrl| {
@@ -285,6 +268,9 @@ impl AppController {
                                 session.character = prev.character;
                                 session.set_realistic_materials(prev.realistic_materials);
                                 session.show_lens_banner = prev.show_lens_banner;
+                            } else if let Some(default_id) = st.engine.config.default_lens_id.clone() {
+                                st.engine.select_lens_for_session(&mut session, Some(&default_id));
+                                session.set_f_stop(st.engine.config.default_aperture);
                             }
                             st.session = Some(session);
                             st.transform = ViewportTransform::default();
@@ -322,7 +308,6 @@ impl AppController {
                 sess.photo_id,
                 sess.full_photo.image.clone(),
                 sess.full_photo.metadata.clone(),
-                sess.is_studio_sample,
                 engine.registry.clone(),
                 variant,
                 res,
@@ -330,17 +315,15 @@ impl AppController {
         };
         self.sync_ui_only();
 
-        let (orig_photo_id, image, metadata, is_studio, registry, variant, res) = job;
+        let (orig_photo_id, image, metadata, registry, variant, res) = job;
         thread::spawn(move || {
-            let choice = if is_studio {
-                DepthEngineChoice::StudioSynthetic
-            } else if registry.is_installed(ModelComponent::Depth(variant)) {
+            let choice = if registry.is_installed(ModelComponent::Depth(variant)) {
                 DepthEngineChoice::DepthPro2(variant)
             } else {
                 DepthEngineChoice::Auto
             };
-            let result = estimate_depth_for_image(&registry, &image, &metadata, choice, variant, res, is_studio)
-                .map_err(|e| e.to_string());
+            let result =
+                estimate_depth_for_image(&registry, &image, &metadata, choice, variant, res).map_err(|e| e.to_string());
 
             on_main_controller(move |ctrl| {
                 {
@@ -407,7 +390,6 @@ impl AppController {
                         Ok(_) => {
                             st.status_message = Some(format!("Installed {}", component.display_name()));
                             if let Some(session) = st.session.as_ref()
-                                && !session.is_studio_sample
                                 && session.using_fallback_depth
                             {
                                 should_rerun_depth = true;
@@ -438,7 +420,6 @@ impl AppController {
                     self.open_photo_async(path);
                 }
             }
-            UiAction::LoadStudioSample => self.load_studio_sample(),
             UiAction::ExportPhoto => self.prompt_and_export_photo(),
             UiAction::SaveRayDiagram => self.prompt_and_save_diagram(false),
             UiAction::SavePsfGallery => self.prompt_and_save_diagram(true),
@@ -458,17 +439,20 @@ impl AppController {
                 {
                     let mut st = self.state.borrow_mut();
                     let AppState { engine, session, .. } = &mut *st;
-                    let changed = session.as_mut().is_some_and(|s| {
-                        let ok = engine.select_lens_for_session(s, lens_id.as_deref());
-                        if ok {
+                    if let Some(s) = session.as_mut() {
+                        if engine.select_lens_for_session(s, lens_id.as_deref()) {
                             s.perspective_warp_override = None;
-                        }
-                        ok
-                    });
-                    if changed {
-                        engine.config.default_lens_id = lens_id;
-                        if let Some(s) = session.as_ref() {
+                            engine.config.default_lens_id = lens_id;
                             engine.config.default_aperture = s.f_stop;
+                            let _ = engine.config.save();
+                        }
+                    } else {
+                        engine.config.default_lens_id = lens_id.clone();
+                        if let Some(lens) =
+                            lens_id.as_deref().and_then(|id| engine.all_lenses().into_iter().find(|l| l.id == id))
+                        {
+                            engine.config.default_aperture =
+                                engine.config.default_aperture.clamp(lens.max_aperture as f32, 22.0);
                         }
                         let _ = engine.config.save();
                     }
@@ -484,8 +468,10 @@ impl AppController {
                     if let Some(s) = st.session.as_mut() {
                         s.set_f_stop(f_stop);
                         st.engine.config.default_aperture = s.f_stop;
-                        let _ = st.engine.config.save();
+                    } else {
+                        st.engine.config.default_aperture = f_stop.clamp(0.05, 64.0);
                     }
+                    let _ = st.engine.config.save();
                 }
                 self.render_and_sync();
                 self.sync_lens_editor_if_open();
@@ -567,7 +553,7 @@ impl AppController {
                     st.engine.config.depth_model = variant;
                     let _ = st.engine.config.save();
                     let installed = st.engine.registry.is_installed(ModelComponent::Depth(variant));
-                    installed && st.session.as_ref().is_some_and(|s| !s.is_studio_sample)
+                    installed && st.session.is_some()
                 };
                 self.sync_ui_only();
                 if should_rerun {
@@ -581,7 +567,7 @@ impl AppController {
                     let _ = st.engine.config.save();
                     let variant = st.engine.config.depth_model;
                     let installed = st.engine.registry.is_installed(ModelComponent::Depth(variant));
-                    installed && st.session.as_ref().is_some_and(|s| !s.is_studio_sample)
+                    installed && st.session.is_some()
                 };
                 self.sync_ui_only();
                 if should_rerun {
@@ -873,6 +859,7 @@ impl AppController {
                 self.render_and_sync();
             }
             ViewportEvent::DropFile(path) => self.open_photo_async(path),
+            ViewportEvent::OpenPhoto => self.handle_ui_action(UiAction::OpenPhoto),
         }
     }
 
@@ -935,7 +922,10 @@ impl AppController {
 
     fn collect_picker_entries(&self) -> (Vec<LensPickerEntry>, Option<String>) {
         let st = self.state.borrow();
-        let active_id = st.session.as_ref().and_then(|s| s.selected_lens_id.clone());
+        let active_id = st
+            .session
+            .as_ref()
+            .map_or_else(|| st.engine.config.default_lens_id.clone(), |s| s.selected_lens_id.clone());
         let mut entries = Vec::new();
         entries.push(LensPickerEntry::native_bypass());
         for l in st.engine.lenses() {
@@ -997,7 +987,12 @@ impl AppController {
             let (entries, active_id) = self.collect_picker_entries();
             picker.set_entries(entries, active_id);
         } else {
-            let active_id = self.state.borrow().session.as_ref().and_then(|s| s.selected_lens_id.clone());
+            let active_id = {
+                let st = self.state.borrow();
+                st.session
+                    .as_ref()
+                    .map_or_else(|| st.engine.config.default_lens_id.clone(), |s| s.selected_lens_id.clone())
+            };
             picker.set_active_lens(active_id);
         }
         if picker.is_visible() && (rebuild_entries || refresh_previews) {
@@ -1005,8 +1000,8 @@ impl AppController {
         }
     }
 
-    /// Streams 2D cutaways and live Metal GPU current-photo previews into the Visual Lens Picker
-    /// off the main thread with instant cancellation on photo/focus/close changes.
+    /// Streams 2D cutaways and (when a photo is open) live Metal GPU current-photo previews into
+    /// the Visual Lens Picker off the main thread with instant cancellation on photo/focus/close changes.
     fn refresh_lens_picker_previews(&self, force_clear_previews: bool) {
         let Some(picker) = self.lens_picker.get() else {
             return;
@@ -1015,49 +1010,35 @@ impl AppController {
             return;
         }
 
-        let job = {
+        let (all_lenses, photo_job) = {
             let st = self.state.borrow();
-            let Some(sess) = st.session.as_ref() else {
-                return;
-            };
-            let focus_centis = (sess.focus_distance_m * 100.0).round() as i32;
-            let sig = (sess.photo_id, focus_centis, sess.realistic_materials);
             let mut all_lenses = Vec::new();
             all_lenses.extend(st.engine.lenses().iter().cloned());
             all_lenses.extend(st.engine.exotic_lenses().iter().cloned());
             all_lenses.extend(st.engine.custom_lenses().iter().cloned());
-            (
-                sig,
-                sess.preview_image.clone(),
-                sess.preview_depth.clone(),
-                sess.focus_distance_m,
-                sess.extra_focus_points.iter().map(|p| p.distance_m).collect::<Vec<f32>>(),
-                sess.distance_mapping,
-                sess.realistic_materials,
-                sess.character.tonemap_curve,
-                sess.character.exposure_ev,
-                sess.full_photo.metadata.effective_35mm_focal().unwrap_or(sess.full_depth.focal_length_35mm_equiv),
-                all_lenses,
-            )
+            let photo_job = st.session.as_ref().map(|sess| {
+                let focus_centis = (sess.focus_distance_m * 100.0).round() as i32;
+                let sig = (sess.photo_id, focus_centis, sess.realistic_materials);
+                (
+                    sig,
+                    sess.preview_image.clone(),
+                    sess.preview_depth.clone(),
+                    sess.focus_distance_m,
+                    sess.extra_focus_points.iter().map(|p| p.distance_m).collect::<Vec<f32>>(),
+                    sess.distance_mapping,
+                    sess.realistic_materials,
+                    sess.character.tonemap_curve,
+                    sess.character.exposure_ev,
+                    sess.full_photo.metadata.effective_35mm_focal().unwrap_or(sess.full_depth.focal_length_35mm_equiv),
+                )
+            });
+            (all_lenses, photo_job)
         };
 
-        let (
-            sig,
-            src_img,
-            src_depth,
-            focus_m,
-            extra_focus,
-            dist_mapping,
-            realistic_materials,
-            tonemap_curve,
-            exposure_ev,
-            src_focal_mm,
-            all_lenses,
-        ) = job;
-
-        let sig_changed = *self.picker_preview_sig.borrow() != Some(sig) || force_clear_previews;
+        let sig_opt = photo_job.as_ref().map(|p| p.0);
+        let sig_changed = *self.picker_preview_sig.borrow() != sig_opt || force_clear_previews;
         if sig_changed {
-            *self.picker_preview_sig.borrow_mut() = Some(sig);
+            *self.picker_preview_sig.borrow_mut() = sig_opt;
             self.picker_rendered_previews.borrow_mut().clear();
             picker.clear_previews();
         }
@@ -1073,15 +1054,19 @@ impl AppController {
             })
             .collect();
 
-        let preview_jobs: Vec<(PickerLensKey, LensPrescription)> = all_lenses
-            .iter()
-            .filter_map(|l| {
-                let k = l.geometry_hash();
-                if already_previews.contains(&k) { None } else { Some((k, l.clone())) }
-            })
-            .collect();
+        let preview_jobs: Vec<(PickerLensKey, LensPrescription)> = if photo_job.is_some() {
+            all_lenses
+                .iter()
+                .filter_map(|l| {
+                    let k = l.geometry_hash();
+                    if already_previews.contains(&k) { None } else { Some((k, l.clone())) }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        let need_bypass_preview = !already_previews.contains(&0);
+        let need_bypass_preview = photo_job.is_some() && !already_previews.contains(&0);
         if cutaway_jobs.is_empty() && preview_jobs.is_empty() && !need_bypass_preview {
             picker.set_render_progress(None);
             return;
@@ -1118,6 +1103,22 @@ impl AppController {
                     }
                 });
             }
+
+            let Some((
+                sig,
+                src_img,
+                src_depth,
+                focus_m,
+                extra_focus,
+                dist_mapping,
+                realistic_materials,
+                tonemap_curve,
+                exposure_ev,
+                src_focal_mm,
+            )) = photo_job
+            else {
+                return;
+            };
 
             if preview_jobs.is_empty() && !need_bypass_preview {
                 return;
@@ -1246,8 +1247,8 @@ impl AppController {
     pub fn open_lens_editor(&self) {
         let (initial_lens, f_stop, realistic_materials, presets) = {
             let st = self.state.borrow();
-            let lens = st.session.as_ref().and_then(PhotoSession::active_lens).unwrap_or_else(zeiss_planar_50);
-            let f_stop = st.session.as_ref().map_or(1.4, |s| s.f_stop);
+            let (lens_opt, f_stop) = active_lens_and_fstop(&st);
+            let lens = lens_opt.unwrap_or_else(zeiss_planar_50);
             let realistic = st.session.as_ref().map_or(st.engine.config.realistic_materials, |s| s.realistic_materials);
             (lens, f_stop, realistic, st.engine.all_lenses())
         };
@@ -1281,9 +1282,8 @@ impl AppController {
     pub fn open_lens_3d_viewer(&self) {
         let (lens, f_stop) = {
             let st = self.state.borrow();
-            let lens = st.session.as_ref().and_then(PhotoSession::active_lens).unwrap_or_else(zeiss_planar_50);
-            let f_stop = st.session.as_ref().map_or(1.4, |s| s.f_stop);
-            (lens, f_stop)
+            let (lens_opt, f_stop) = active_lens_and_fstop(&st);
+            (lens_opt.unwrap_or_else(zeiss_planar_50), f_stop)
         };
 
         if let Some(viewer) = self.lens_viewer_3d.get() {
@@ -1363,8 +1363,7 @@ impl AppController {
         };
         let (active_lens, f_stop, realistic_materials, presets) = {
             let st = self.state.borrow();
-            let lens = st.session.as_ref().and_then(PhotoSession::active_lens);
-            let f_stop = st.session.as_ref().map_or(1.4, |s| s.f_stop);
+            let (lens, f_stop) = active_lens_and_fstop(&st);
             let realistic = st.session.as_ref().map_or(st.engine.config.realistic_materials, |s| s.realistic_materials);
             (lens, f_stop, realistic, st.engine.all_lenses())
         };
@@ -1377,9 +1376,7 @@ impl AppController {
         };
         let (active_lens, f_stop) = {
             let st = self.state.borrow();
-            let lens = st.session.as_ref().and_then(PhotoSession::active_lens);
-            let f_stop = st.session.as_ref().map_or(1.4, |s| s.f_stop);
-            (lens, f_stop)
+            active_lens_and_fstop(&st)
         };
         if let Some(lens) = active_lens {
             viewer.sync_lens(&lens, f_stop);
@@ -1486,11 +1483,14 @@ impl AppController {
 
     fn sync_ui_only(&self) {
         // Build owned snapshot inside tight borrow scope, then drop `st` BEFORE calling AppKit!
-        let snapshot = {
+        let snap = {
             let st = self.state.borrow();
-            st.session.as_ref().map(|sess| build_ui_sync_snapshot(&st, sess))
+            match st.session.as_ref() {
+                Some(sess) => build_ui_sync_snapshot(&st, sess),
+                None => build_empty_ui_sync_snapshot(&st),
+            }
         };
-        let (Some(snap), Some(ui)) = (snapshot, self.ui.get()) else {
+        let Some(ui) = self.ui.get() else {
             return;
         };
 
@@ -1499,7 +1499,11 @@ impl AppController {
         ui.toolbar.sync_view_mode(snap.effective_view_mode);
         ui.toolbar.sync_advanced_mode(snap.advanced_mode);
         ui.inspector.sync(&snap.inspector);
-        ui.viewport.update_hud(snap.hud);
+        if let Some(hud) = snap.hud {
+            ui.viewport.update_hud(hud);
+        } else {
+            ui.viewport.show_empty_state(snap.empty_status.as_deref(), snap.empty_busy);
+        }
     }
 
     fn sync_hud_only(&self) {
@@ -1824,9 +1828,9 @@ impl AppController {
     fn prompt_and_save_diagram(&self, is_psf: bool) {
         let info = {
             let st = self.state.borrow();
-            st.session
-                .as_ref()
-                .and_then(|sess| sess.active_lens().map(|lens| (lens, sess.f_stop, sess.focus_distance_m)))
+            let (lens_opt, f_stop) = active_lens_and_fstop(&st);
+            let focus_m = st.session.as_ref().map_or(2.0, |s| s.focus_distance_m);
+            lens_opt.map(|lens| (lens, f_stop, focus_m))
         };
         let Some((lens, f_stop, focus_m)) = info else {
             return;
@@ -2125,6 +2129,91 @@ fn bake_session_perspective_into_lens(sess: &PhotoSession, lens: &mut LensPrescr
     }
 }
 
+fn active_lens_and_fstop(st: &AppState) -> (Option<LensPrescription>, f32) {
+    if let Some(sess) = st.session.as_ref() {
+        return (sess.active_lens(), sess.f_stop);
+    }
+    let lens = st
+        .engine
+        .config
+        .default_lens_id
+        .as_deref()
+        .and_then(|id| st.engine.all_lenses().into_iter().find(|l| l.id == id));
+    let f_stop = match lens.as_ref() {
+        Some(l) => st.engine.config.default_aperture.clamp(l.max_aperture as f32, 22.0),
+        None => st.engine.config.default_aperture.max(1.4),
+    };
+    (lens, f_stop)
+}
+
+fn build_empty_ui_sync_snapshot(st: &AppState) -> UiSyncSnapshot {
+    let (active_lens, f_stop) = active_lens_and_fstop(st);
+    let tier = st.engine.config.depth_model;
+    let res = st.engine.config.depth_resolution;
+    let reg = &st.engine.registry;
+    let advanced_mode = st.engine.config.advanced_mode;
+
+    let window_title = format_window_title(active_lens.as_ref(), f_stop);
+    let window_subtitle = if let Some((comp, frac)) = st.download_progress {
+        format!("Downloading {}… {}%", comp.display_name(), (frac * 100.0).round() as u32)
+    } else if let Some(msg) = st.status_message.as_ref() {
+        msg.clone()
+    } else {
+        "Open a photograph (⌘O) or drag and drop onto the canvas".to_string()
+    };
+
+    let custom_lenses: Vec<(String, String)> =
+        st.engine.custom_lenses().iter().map(|l| (l.id.clone(), l.full_name.clone())).collect();
+
+    let inspector = InspectorSyncState {
+        exif_badge: "No Photo".to_string(),
+        selected_lens_id: st.engine.config.default_lens_id.clone(),
+        active_lens,
+        f_stop,
+        distance_mapping: st.engine.config.distance_mapping,
+        focus_distance_m: 2.0,
+        focus_point_count: 0,
+        character: st.engine.config.character,
+        realistic_materials: st.engine.config.realistic_materials,
+        show_lens_banner: st.engine.config.show_lens_banner,
+        depth_backend_name: "No Photo".to_string(),
+        selected_tier: tier,
+        selected_res: res,
+        tier_installed: [
+            reg.is_installed(ModelComponent::Depth(DepthModelVariant::Small)),
+            reg.is_installed(ModelComponent::Depth(DepthModelVariant::Base)),
+            reg.is_installed(ModelComponent::Depth(DepthModelVariant::Large)),
+            reg.is_installed(ModelComponent::Depth(DepthModelVariant::Huge)),
+        ],
+        fov_installed: reg.is_installed(ModelComponent::Fov),
+        busy_depth: st.busy_depth,
+        downloading: st.download_progress,
+        advanced_mode,
+        custom_lenses,
+        unconstrained_aperture: false,
+        perspective_mode: PerspectiveMode::Entocentric,
+        perspective_warp: 0.0,
+    };
+
+    let empty_busy = st.busy_depth || st.download_progress.is_some();
+    let empty_status = if let Some((comp, frac)) = st.download_progress {
+        Some(format!("Downloading {}… {}%", comp.display_name(), (frac * 100.0).round() as u32))
+    } else {
+        st.status_message.clone()
+    };
+
+    UiSyncSnapshot {
+        window_title,
+        window_subtitle,
+        effective_view_mode: ViewMode::Rendered,
+        advanced_mode,
+        inspector,
+        hud: None,
+        empty_status,
+        empty_busy,
+    }
+}
+
 fn build_ui_sync_snapshot(st: &AppState, sess: &PhotoSession) -> UiSyncSnapshot {
     let active_lens = sess.active_lens();
     let tier = st.engine.config.depth_model;
@@ -2139,9 +2228,7 @@ fn build_ui_sync_snapshot(st: &AppState, sess: &PhotoSession) -> UiSyncSnapshot 
         st.status_message.clone().unwrap_or_else(|| format!("Estimating Depth Pro 2 {}…", tier_label(tier)))
     } else {
         let meta = &sess.full_photo.metadata;
-        let depth_tag = if sess.is_studio_sample {
-            "Studio Depth".to_string()
-        } else if sess.using_fallback_depth {
+        let depth_tag = if sess.using_fallback_depth {
             "Synthetic Depth".to_string()
         } else {
             format!("Depth Pro 2 {}", tier_label(tier))
@@ -2203,7 +2290,9 @@ fn build_ui_sync_snapshot(st: &AppState, sess: &PhotoSession) -> UiSyncSnapshot 
         effective_view_mode,
         advanced_mode,
         inspector,
-        hud: build_hud_state(st, sess),
+        hud: Some(build_hud_state(st, sess)),
+        empty_status: None,
+        empty_busy: false,
     }
 }
 

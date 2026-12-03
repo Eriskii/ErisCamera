@@ -6,15 +6,17 @@ Physically-based optical camera and lens simulator for macOS (with a shared, cro
 
 ---
 
-## Optical Cutaways & Lens Renders
+## Optical Cutaways & Real-Photo Lens Renders
 
-Every lens is traced in 3D from its real multi-element surface prescription (spherical & even-aspheric surfaces, Sellmeier/Cauchy glass dispersion, mechanical clear apertures, polygonal iris blades, Beer-Lambert absorption, Mie scattering, and relativistic geodesic deflection for black-hole lab presets).
+Every lens is traced in 3D from its multi-element surface prescription (spherical & even-aspheric surfaces, Sellmeier/Cauchy glass dispersion, mechanical clear apertures, polygonal iris blades, Beer-Lambert absorption, Mie scattering, and relativistic geodesic deflection for black-hole lab presets). Below, the same real photograph is rendered through three very different optical systems using **Apple Depth Pro 2 H+** and Metal:
 
-| 3D Optical Bench Cutaway | Rendered Output |
+| Lens & 3D Optical Cutaway | Real-Photo Metal Render (Depth Pro 2 H+) |
 | :---: | :---: |
-| ![Canon EF 135mm f/2L USM 3D Cutaway](docs/images/canon-135l-3d.png)<br>**Canon EF 135mm f/2L USM** (`10E/8G · 952 g`, dual emerald-mint `N-FK51A` UD front elements) | ![Kodak Aero-Ektar 178mm f/2.5 (ThO₂) Studio Render](docs/images/aero-ektar-178-render.jpg)<br>**Kodak Aero-Ektar 178mm f/2.5 (`ThO₂`)** — authentic aged radioactive thorium glass amber cast (`23.6 mm` `ThO₂` path, zero haze) |
-| ![Kodak Aero-Ektar 178mm f/2.5 (ThO₂) 3D Cutaway](docs/images/aero-ektar-178-3d.png)<br>**Kodak Aero-Ektar 178mm f/2.5 (`ThO₂`)** (`7E/5G · 1.27 kg`, glowing uranium-amber thoriated rear elements) | ![Singulux 50mm f/2.8 APO-GR Studio Render](docs/images/singulux-50-render.jpg)<br>**Singulux 50mm f/2.8 APO-GR** — pure-vacuum imaging with zero glass, `40` micro-black holes, and zero chromatic dispersion |
-| ![Singulux 50mm f/2.8 APO-GR 3D Cutaway](docs/images/singulux-50-3d.png)<br>**Singulux 50mm f/2.8 APO-GR** (`40` Schwarzschild singularities in 4 rings · `1.19×10²⁶ kg` / `19.9 Earths`) | *Toggle **Realistic Materials** to compare aged thorium amber glass against UV-bleached clear glass, or turbid cheddar/liquid optics against ideal clear media.* |
+| ![Canon EF 135mm f/2L USM 3D Cutaway](docs/images/canon-135l-3d.png)<br>**Canon EF 135mm f/2L USM**<br>`10E/8G · 952 g` · dual emerald-mint `N-FK51A` UD front elements | ![Canon EF 135mm f/2L USM Render](docs/images/canon-135l-render.jpg)<br>**Canon EF 135mm f/2L USM @ f/2.0**<br>Crisp subject separation & creamy 135mm telephoto compression |
+| ![Kodak Aero-Ektar 178mm f/2.5 (ThO₂) 3D Cutaway](docs/images/aero-ektar-178-3d.png)<br>**Kodak Aero-Ektar 178mm f/2.5 (`ThO₂`)**<br>`7E/5G · 1.27 kg` · glowing uranium-amber thoriated rear elements | ![Kodak Aero-Ektar 178mm f/2.5 (ThO₂) Render](docs/images/aero-ektar-178-render.jpg)<br>**Kodak Aero-Ektar 178mm f/2.5 (`ThO₂`) @ f/2.5**<br>Medium-format blur with aged radioactive thorium amber tint (toggle *Realistic Materials* off for UV-cured clear glass) |
+| ![Singulux 50mm f/2.8 APO-GR 3D Cutaway](docs/images/singulux-50-3d.png)<br>**Singulux 50mm f/2.8 APO-GR**<br>`40` Schwarzschild black holes in 4 rings · `1.19×10²⁶ kg` (`19.9 Earths`) | ![Singulux 50mm f/2.8 APO-GR Render](docs/images/singulux-50-render.jpg)<br>**Singulux 50mm f/2.8 APO-GR @ f/2.8**<br>Pure-vacuum gravitational focusing with zero glass and zero chromatic dispersion |
+
+<sub>Source photograph rendered above: <em>Brown pelican in front of the Golden Gate Bridge</em> (CC0 Public Domain, Wikimedia Commons).</sub>
 
 ---
 
@@ -150,7 +152,7 @@ make test
 
 ## Using the macOS App
 
-Launch `ErisCamera.app` (or run `eriscamera [photo]`). It opens into an interactive Studio HDR Sample scene immediately so you can test every lens, aperture stop, and focus plane before opening a photo—or press **⌘O** / drag-and-drop any RAW, DNG, HEIC, JPEG, PNG, or TIFF onto the window.
+Launch `ErisCamera.app` (or run `eriscamera [photo]`), then press **⌘O** or drag-and-drop any RAW, DNG, HEIC, JPEG, PNG, or TIFF onto the window. Even before opening a photo, you can browse lenses (`⌘K`), inspect 2D/3D optical cutaways, import `.zmx`/`.dat`/`.txt` files (`⇧⌘I`), and download Apple Depth Pro 2 Core ML weights.
 
 - **Visual Lens Library (`⌘K`)**: Click **Lenses** in the toolbar or press **⌘K** to browse all 26+ lenses with live Metal previews of your active photo and 2D optical cutaways.
 - **Import Prescriptions (`⇧⌘I`)**: Open any `.zmx`, `.dat`, `.txt`, or `.erislens` file straight into your custom library.
@@ -173,9 +175,9 @@ eriscamera photo.dng
 # Render a photo with Canon EF 135mm f/2L USM and exhibition top banner
 eriscamera render photo.dng -o out.jpg --lens canon-ef-135-f2l --aperture 2.0 --focus-xy 0.50,0.45 --banner
 
-# Render the Studio HDR sample through radioactive Kodak Aero-Ektar 178mm (realistic vs UV-cured)
-eriscamera render --studio-sample --banner --lens kodak-aero-ektar-178 --aperture 2.5 --focus 1.25 -o aero_ektar.jpg
-eriscamera render --studio-sample --banner --lens kodak-aero-ektar-178 --ideal-materials -o aero_ektar_uv_cured.jpg
+# Render a photo through radioactive Kodak Aero-Ektar 178mm (aged ThO₂ tint vs UV-cured clear glass)
+eriscamera render photo.jpg --banner --lens kodak-aero-ektar-178 --aperture 2.5 --focus-xy 0.50,0.45 -o aero_ektar.jpg
+eriscamera render photo.jpg --banner --lens kodak-aero-ektar-178 --ideal-materials -o aero_ektar_uv_cured.jpg
 
 # Import Zemax (.zmx), PBRT (.dat), or PhotonsToPhotos (.txt) lenses
 eriscamera import-lens patent.zmx --save
@@ -196,9 +198,9 @@ eriscamera models status
 eriscamera models download h+
 eriscamera models download fov
 
-# Render a 2× Retina headless UI or Visual Lens Picker snapshot
-eriscamera snapshot -o ui_snapshot.png --lens zeiss-planar-50 --aperture 1.4
-eriscamera snapshot --picker --filter vintage -o picker_vintage.png
+# Render a 2× Retina headless UI or Visual Lens Picker snapshot on a photo
+eriscamera snapshot --photo photo.jpg -o ui_snapshot.png --lens zeiss-planar-50 --aperture 1.4
+eriscamera snapshot --picker --photo photo.jpg --filter vintage -o picker_vintage.png
 ```
 
 ## Paths & Settings

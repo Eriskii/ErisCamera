@@ -1,12 +1,5 @@
-use std::path::PathBuf;
-
-use eriscamera_depth::{
-    DepthEstimator, DepthMap, DepthRequest, DistanceMapping, FocalSource, StudioSceneDepthEstimator,
-};
-use eriscamera_image::{
-    ColorSpace, ExportFormat, LinearRgbImage, ToneMapCurve, export_image, generate_studio_sample_photo,
-    srgb_to_linear_channel,
-};
+use eriscamera_depth::{DepthMap, DistanceMapping, FocalSource};
+use eriscamera_image::{ColorSpace, LinearRgbImage, ToneMapCurve};
 use eriscamera_optics::{
     Glass, LensPsfAtlas, PerspectiveMode, PsfAtlasConfig, SpectralTarget, SurfaceKind, einstein_grav_50,
     generate_psf_atlas, helios_44_2_58, hypercentric_35, kerr_spin_50, leica_summilux_35, reissner_charged_50,
@@ -15,29 +8,75 @@ use eriscamera_optics::{
 
 use crate::{BokehQuality, OpticalRenderer, RenderParams, ViewMode};
 
-fn scratch_dir() -> PathBuf {
-    let dir = PathBuf::from("/Users/eris/.gemini/antigravity-cli/brain/956b7f06-1ad9-45b9-8d19-2be9a159b3ee/scratch");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
+/// Minimal test-only optical bench calibration chart (3 depth planes: 0.55 m near target,
+/// 1.25 m neutral bar-chart target, and 4.5 m+ background point sources) for verifying GPU
+/// focus racking, bokeh expansion, stop-down, white balance, and absorption mathematically.
+fn make_optical_calibration_scene(w: u32, h: u32) -> (LinearRgbImage, DepthMap) {
+    let aspect = w as f32 / h as f32;
+    let mut img = LinearRgbImage::zeros(w, h, ColorSpace::LinearSrgb);
+    let mut meters = vec![5.0_f32; (w as usize) * (h as usize)];
 
-/// Saves a display-encoded RGBA8 buffer losslessly to an 8-bit sRGB PNG via `eriscamera-image`.
-fn save_rgba8_png(path: &std::path::Path, width: u32, height: u32, rgba8: &[u8]) {
-    let pixels: Vec<[f32; 3]> = rgba8
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|px| {
-            [
-                srgb_to_linear_channel(f32::from(px[0]) / 255.0),
-                srgb_to_linear_channel(f32::from(px[1]) / 255.0),
-                srgb_to_linear_channel(f32::from(px[2]) / 255.0),
-            ]
-        })
-        .collect();
-    let img = LinearRgbImage::from_pixels(width, height, pixels, ColorSpace::LinearSrgb);
-    export_image(path, &img, ExportFormat::Png8, ToneMapCurve::None, 0.0, ColorSpace::LinearSrgb)
-        .expect("export scratch PNG");
+    const POINTS: &[(f32, f32, [f32; 3])] = &[
+        (0.10, 0.14, [10.0, 5.5, 1.5]),
+        (0.24, 0.12, [9.5, 5.2, 1.6]),
+        (0.64, 0.14, [11.0, 6.0, 1.8]),
+        (0.76, 0.24, [9.5, 4.8, 1.2]),
+        (0.88, 0.14, [10.5, 5.4, 1.4]),
+        (0.84, 0.30, [1.2, 7.6, 10.5]),
+        (0.14, 0.42, [1.0, 7.2, 10.0]),
+        (0.44, 0.15, [9.0, 2.5, 3.0]),
+    ];
+
+    for y in 0..h {
+        let v = (y as f32 + 0.5) / h as f32;
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let mut rgb = [0.025, 0.025, 0.032];
+            let mut d = 4.50 + 2.50 * (1.0 - v).clamp(0.0, 1.0);
+
+            // Background HDR point sources (4.5m..7.0m)
+            if v < 0.60 {
+                let r = (0.011_f32).max(1.2 / h as f32);
+                let r2 = r * r;
+                for &(pu, pv, col) in POINTS {
+                    let dx = (u - pu) * aspect;
+                    let dy = v - pv;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < r2 * 16.0 {
+                        let wgt = (-d2 / (r2 * 0.55)).exp();
+                        rgb[0] += col[0] * 2.5 * wgt;
+                        rgb[1] += col[1] * 2.5 * wgt;
+                        rgb[2] += col[2] * 2.5 * wgt;
+                    }
+                }
+            }
+
+            // Midground neutral gray resolution bar target (1.25 m, u = 0.64..0.82, v = 0.39..0.69)
+            if (0.64..=0.82).contains(&u) && (0.39..=0.69).contains(&v) {
+                d = 1.25;
+                let cu = (u - 0.64) / 0.18;
+                let cv = (v - 0.39) / 0.30;
+                let dark_bar = (cv > 0.12 && cv < 0.88 && cu > 0.10 && cu < 0.90)
+                    && if cv < 0.50 { (cu * 36.0).sin() < 0.0 } else { (cv * 32.0).sin() < 0.0 };
+                rgb = if dark_bar { [0.04, 0.04, 0.04] } else { [0.60, 0.60, 0.60] };
+            }
+
+            // Foreground high-contrast bar target (0.55 m, u = 0.15..0.32, v = 0.70..0.94)
+            if (0.15..=0.32).contains(&u) && (0.70..=0.94).contains(&v) {
+                d = 0.55;
+                let fu = (u - 0.15) / 0.17;
+                let fv = (v - 0.70) / 0.24;
+                let check = ((fu * 16.0).sin() > 0.0) ^ ((fv * 16.0).sin() > 0.0);
+                rgb = if check { [0.75, 0.75, 0.75] } else { [0.05, 0.08, 0.12] };
+            }
+
+            img.set(x, y, rgb);
+            meters[(y * w + x) as usize] = d;
+        }
+    }
+    let focal_px = (50.0 / 43.2666) * ((w * w + h * h) as f32).sqrt();
+    let depth = DepthMap::from_meters(w, h, meters, focal_px, FocalSource::Exif, "Calibration", 0.0);
+    (img, depth)
 }
 
 fn fast_atlas_config() -> PsfAtlasConfig {
@@ -178,9 +217,7 @@ fn headless_metal_pipeline_bokeh_focus_rack_and_view_modes() {
     eprintln!("wgpu adapter: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
 
     let (w, h) = (640u32, 426u32);
-    let photo = generate_studio_sample_photo(w, h);
-    let mut depth_est = StudioSceneDepthEstimator::new();
-    let depth = depth_est.estimate(&photo.image, &DepthRequest::default()).expect("estimate studio depth");
+    let (photo_img, depth) = make_optical_calibration_scene(w, h);
 
     let planar = zeiss_planar_50();
     let helios = helios_44_2_58();
@@ -189,9 +226,9 @@ fn headless_metal_pipeline_bokeh_focus_rack_and_view_modes() {
     let atlas_planar_125: LensPsfAtlas = generate_psf_atlas(&planar, 1.4, 1.25, &cfg);
     let atlas_helios_055: LensPsfAtlas = generate_psf_atlas(&helios, 2.0, 0.55, &cfg);
 
-    renderer.upload_photo(1, &photo.image, &depth).expect("upload studio photo");
+    renderer.upload_photo(1, &photo_img, &depth).expect("upload calibration photo");
     // Uploading same ID again should hit the cache seamlessly.
-    renderer.upload_photo(1, &photo.image, &depth).expect("cached photo upload");
+    renderer.upload_photo(1, &photo_img, &depth).expect("cached photo upload");
     assert_eq!(renderer.photo_dimensions(), Some((w, h)));
 
     // 1. Bypass baseline.
@@ -334,14 +371,6 @@ fn headless_metal_pipeline_bokeh_focus_rack_and_view_modes() {
     };
     assert!(sample_diff(&out_split.linear, &out_bypass.linear, w / 4, h / 4) < 1e-3);
     assert!(sample_diff(&out_split.linear, &out_planar_055.linear, 3 * w / 4, h / 4) < 1e-3);
-
-    // 9. Save scratch PNGs for direct visual verification!
-    let scratch = scratch_dir();
-    save_rgba8_png(&scratch.join("studio_planar50_f14_focus055.png"), w, h, &out_planar_055.srgb_rgba8);
-    save_rgba8_png(&scratch.join("studio_planar50_f14_focus125.png"), w, h, &out_planar_125.srgb_rgba8);
-    save_rgba8_png(&scratch.join("studio_helios58_f20_focus055.png"), w, h, &out_helios_055.srgb_rgba8);
-    save_rgba8_png(&scratch.join("studio_depth_heatmap_focus125.png"), w, h, &out_heatmap.srgb_rgba8);
-    save_rgba8_png(&scratch.join("studio_split_compare.png"), w, h, &out_split.srgb_rgba8);
 }
 
 #[test]
@@ -428,8 +457,6 @@ fn corner_psf_exhibits_tangential_cats_eye_swirl_and_vignetting() {
         corner_flux < center_flux * 0.83,
         "corner bokeh total flux ({corner_flux:.1}) should be vignetted well below center ({center_flux:.1})"
     );
-
-    save_rgba8_png(&scratch_dir().join("point_lights_helios58_swirl.png"), w, h, &out.srgb_rgba8);
 }
 
 #[test]
@@ -470,10 +497,8 @@ fn params_defaults_serde_validation_tonemaps_aperture_and_resize() {
     assert!(matches!(renderer.upload_photo(1, &empty_img, &empty_depth), Err(crate::RenderError::InvalidInput(_))));
 
     let (w, h) = (320u32, 214u32);
-    let photo = generate_studio_sample_photo(w, h);
-    let mut depth_est = StudioSceneDepthEstimator::new();
-    let depth = depth_est.estimate(&photo.image, &DepthRequest::default()).expect("depth");
-    renderer.upload_photo(10, &photo.image, &depth).expect("upload 320x214");
+    let (photo_img, depth) = make_optical_calibration_scene(w, h);
+    renderer.upload_photo(10, &photo_img, &depth).expect("upload 320x214");
 
     // Verify `bypass_lens = true` works cleanly even before uploading a custom PSF atlas.
     let bp = RenderParams { bypass_lens: true, ..RenderParams::default() };
@@ -527,9 +552,8 @@ fn params_defaults_serde_validation_tonemaps_aperture_and_resize() {
     );
 
     // Verify dynamic target reallocation when uploading a photo with new dimensions (160x120).
-    let small = generate_studio_sample_photo(160, 120);
-    let small_depth = depth_est.estimate(&small.image, &DepthRequest::default()).expect("small depth");
-    renderer.upload_photo(11, &small.image, &small_depth).expect("upload 160x120");
+    let (small_img, small_depth) = make_optical_calibration_scene(160, 120);
+    renderer.upload_photo(11, &small_img, &small_depth).expect("upload 160x120");
     assert_eq!(renderer.photo_dimensions(), Some((160, 120)));
     let out_small = renderer.render_readback(&p40).expect("render 160x120");
     assert_finite_output(&out_small, 160, 120);
@@ -746,9 +770,7 @@ fn render_params_for_exotic_lenses_and_neutral_defaults() {
 fn advanced_multifocus_hypercentric_and_gravitational_field() {
     let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
     let (w, h) = (480u32, 320u32);
-    let photo = generate_studio_sample_photo(w, h);
-    let mut depth_est = StudioSceneDepthEstimator::new();
-    let depth = depth_est.estimate(&photo.image, &DepthRequest::default()).expect("estimate studio depth");
+    let (photo_img, depth) = make_optical_calibration_scene(w, h);
 
     let cfg = PsfAtlasConfig {
         kernel_size: 25,
@@ -761,7 +783,7 @@ fn advanced_multifocus_hypercentric_and_gravitational_field() {
 
     let planar = zeiss_planar_50();
     let atlas_planar = generate_psf_atlas(&planar, 1.4, 0.55, &cfg);
-    renderer.upload_photo(101, &photo.image, &depth).expect("upload studio photo");
+    renderer.upload_photo(101, &photo_img, &depth).expect("upload calibration photo");
     renderer.upload_psf_atlas(&atlas_planar).expect("upload planar atlas");
 
     // 1. Multi-focus: simultaneously focus on foreground cup (0.55m) AND background lights (4.5m).
@@ -979,15 +1001,13 @@ fn summilux_35_corners_blur_smoothly_at_typical_focus() {
 fn subphysical_f020_blurs_all_regions_without_tile_seams() {
     let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
     let (w, h) = (800u32, 534u32);
-    let photo = generate_studio_sample_photo(w, h);
-    let mut depth_est = StudioSceneDepthEstimator::new();
-    let depth = depth_est.estimate(&photo.image, &DepthRequest::default()).expect("estimate studio depth");
+    let (photo_img, depth) = make_optical_calibration_scene(w, h);
 
     let mut planar = zeiss_planar_50();
     planar.allow_unconstrained_aperture = true;
     let atlas = generate_psf_atlas(&planar, 0.20, 1.25, &fast_atlas_config());
 
-    renderer.upload_photo(202, &photo.image, &depth).expect("upload studio photo");
+    renderer.upload_photo(202, &photo_img, &depth).expect("upload calibration photo");
     renderer.upload_psf_atlas(&atlas).expect("upload planar f/0.20 atlas");
 
     let mut bypass_params = RenderParams::for_lens(&planar, 1.25, 0.20, 50.0);
@@ -1153,11 +1173,9 @@ fn blackhole_quadruplet_produces_sharp_normal_image() {
 
     let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
     let (w, h) = (640u32, 426u32);
-    let photo = generate_studio_sample_photo(w, h);
-    let mut depth_est = StudioSceneDepthEstimator::new();
-    let depth = depth_est.estimate(&photo.image, &DepthRequest::default()).expect("estimate studio depth");
+    let (photo_img, depth) = make_optical_calibration_scene(w, h);
 
-    renderer.upload_photo(303, &photo.image, &depth).expect("upload studio photo");
+    renderer.upload_photo(303, &photo_img, &depth).expect("upload calibration photo");
     renderer.upload_psf_atlas(&atlas).expect("upload 16-BH quadruplet PSF atlas");
 
     // Bypass baseline.
@@ -1523,10 +1541,8 @@ fn ergolux_coulomblux_and_fromagelux_render_sharp_images_on_metal() {
 
     let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
     let (w, h) = (640u32, 426u32);
-    let photo = generate_studio_sample_photo(w, h);
-    let mut depth_est = StudioSceneDepthEstimator::new();
-    let depth = depth_est.estimate(&photo.image, &DepthRequest::default()).expect("estimate studio depth");
-    renderer.upload_photo(505, &photo.image, &depth).expect("upload studio photo");
+    let (photo_img, depth) = make_optical_calibration_scene(w, h);
+    renderer.upload_photo(505, &photo_img, &depth).expect("upload calibration photo");
 
     let cfg = PsfAtlasConfig {
         kernel_size: 33,
@@ -1582,10 +1598,8 @@ fn thoriated_and_new_real_lenses_render_on_metal() {
 
     let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
     let (w, h) = (480u32, 320u32);
-    let photo = generate_studio_sample_photo(w, h);
-    let mut depth_est = StudioSceneDepthEstimator::new();
-    let depth = depth_est.estimate(&photo.image, &DepthRequest::default()).expect("estimate studio depth");
-    renderer.upload_photo(606, &photo.image, &depth).expect("upload studio photo");
+    let (photo_img, depth) = make_optical_calibration_scene(w, h);
+    renderer.upload_photo(606, &photo_img, &depth).expect("upload calibration photo");
 
     let cfg_real = PsfAtlasConfig {
         kernel_size: 25,

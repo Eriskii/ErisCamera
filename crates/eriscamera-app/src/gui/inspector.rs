@@ -77,7 +77,6 @@ const PUPIL_LOG_MAX: f64 = 2.698_970_004_336_018_7; // log10(500.0)
 #[derive(Debug, Clone)]
 pub enum UiAction {
     OpenPhoto,
-    LoadStudioSample,
     ExportPhoto,
     SetViewMode(ViewMode),
     ToggleAdvancedMode,
@@ -742,7 +741,7 @@ impl InspectorPanel {
 
         let depth_backend_label = make_semantic_label(
             mtm,
-            "Studio Scene",
+            "No Photo",
             &font_ui(11.0, weight_regular()),
             &color_tertiary_label(),
             NSTextAlignment::Right,

@@ -14,15 +14,13 @@ use crate::config::AppConfig;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum DepthEngineChoice {
     /// Automatically uses Apple Depth Pro 2 Core ML (on macOS) if the requested variant is
-    /// installed, falling back seamlessly to `Synthetic` / `StudioSynthetic` otherwise.
+    /// installed, falling back seamlessly to `Synthetic` otherwise.
     #[default]
     Auto,
     /// Explicitly requires Apple Depth Pro 2 Core ML with the specified tier (errors if missing).
     DepthPro2(DepthModelVariant),
     /// Deterministic fast synthetic depth map (offline / testing).
     Synthetic,
-    /// Analytic studio scene depth aligned pixel-for-pixel with `generate_studio_sample_photo`.
-    StudioSynthetic,
 }
 
 /// Interactive focus point on the photo surface in normalized UV and metric depth.
@@ -42,12 +40,10 @@ pub const MAX_FOCUS_POINTS: usize = 16;
 pub struct PhotoSession {
     /// Monotonically increasing photo identifier for GPU texture upload caching.
     pub photo_id: u64,
-    /// Original file path on disk, or `None` for the built-in Studio Sample Scene.
+    /// Original file path on disk, if loaded from a file.
     pub source_path: Option<PathBuf>,
     /// Human-readable display name shown in the window header.
     pub display_name: String,
-    /// Whether this session is the synthetic HDR studio showcase scene.
-    pub is_studio_sample: bool,
     /// Full-resolution decoded linear HDR photo and EXIF metadata.
     pub full_photo: DecodedPhoto,
     /// Preview-resolution linear HDR image for buttery-smooth interactive GPU rendering.
@@ -96,7 +92,6 @@ impl PhotoSession {
         photo_id: u64,
         source_path: Option<PathBuf>,
         display_name: String,
-        is_studio_sample: bool,
         full_photo: DecodedPhoto,
         full_depth: DepthMap,
         using_fallback_depth: bool,
@@ -109,8 +104,7 @@ impl PhotoSession {
             full_depth.resize_bilinear(preview_image.width, preview_image.height)
         };
 
-        // Default reticle: foreground espresso cup on studio sample, center subject on real photos.
-        let focus_uv = if is_studio_sample { [0.22, 0.80] } else { [0.50, 0.50] };
+        let focus_uv = [0.50, 0.50];
         let focus_distance_m = full_depth.sample_robust_focus_meters(focus_uv[0], focus_uv[1]);
 
         let selected_lens_id = config.default_lens_id.clone().filter(|id| find_lens(id).is_some());
@@ -123,7 +117,6 @@ impl PhotoSession {
             photo_id,
             source_path,
             display_name,
-            is_studio_sample,
             full_photo,
             preview_image,
             full_depth,
@@ -228,10 +221,9 @@ impl PhotoSession {
         self.focus_distance_m = meters.clamp(0.15, 200.0);
     }
 
-    /// Resets the primary focus reticle back to the default subject location.
+    /// Resets the primary focus reticle back to center frame.
     pub fn reset_focus(&mut self) -> f32 {
-        let uv = if self.is_studio_sample { [0.22, 0.80] } else { [0.50, 0.50] };
-        self.set_focus_uv(uv[0], uv[1])
+        self.set_focus_uv(0.50, 0.50)
     }
 
     /// Returns all active focus points: primary focus at index `0`, followed by any extra points.

@@ -16,10 +16,10 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAppearanceCustomization, NSAutoresizingMaskOptions, NSCursor, NSDragOperation, NSDraggingDestination,
-    NSDraggingInfo, NSEvent, NSEventModifierFlags, NSPasteboardTypeFileURL, NSResponder, NSTextAlignment, NSTextField,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView,
+    NSAppearanceCustomization, NSAutoresizingMaskOptions, NSButton, NSControlSize, NSCursor, NSDragOperation,
+    NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSImageScaling, NSImageView,
+    NSPasteboardTypeFileURL, NSResponder, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGMutablePath;
@@ -31,10 +31,11 @@ use crate::coords::{
     ViewportGeometry, hit_test_focus_point, hit_test_split_divider, image_rect_in_viewport, image_uv_to_viewport_pt,
     split_x_for_viewport_pt, viewport_pt_to_image_uv,
 };
-use crate::gui::controls::{StatusDotView, StatusTone, make_semantic_label};
+use crate::gui::controls::{Action, StatusDotView, StatusTone, make_push_button, make_semantic_label};
 use crate::theme::{
-    CANVAS_BG, CLEAR, cf_as_any_object, cg_color, color_label, color_separator, disable_ca_actions, font_digits,
-    font_ui, rasterize_reticle_badge, reticle_color, weight_medium, weight_semibold,
+    CANVAS_BG, CLEAR, cf_as_any_object, cg_color, color_accent, color_label, color_secondary_label, color_separator,
+    disable_ca_actions, font_digits, font_ui, rasterize_reticle_badge, reticle_color, sf_symbol_image, weight_medium,
+    weight_regular, weight_semibold,
 };
 
 const RETICLE_SIZE: f64 = 38.0;
@@ -73,6 +74,7 @@ pub enum ViewportEvent {
     SelectViewMode(ViewMode),
     SpaceBypassHeld(bool),
     DropFile(PathBuf),
+    OpenPhoto,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +198,12 @@ struct HudElements {
 
     split_left_pill: Retained<HudPillView>,
     split_right_pill: Retained<HudPillView>,
+
+    // Centered empty-state drop zone shown when no photo is loaded yet
+    empty_card: Retained<NSView>,
+    empty_status_label: Retained<NSTextField>,
+    _empty_open_btn: Retained<NSButton>,
+    _empty_open_action: Retained<Action>,
 }
 
 #[derive(Default)]
@@ -510,8 +518,9 @@ impl ViewportView {
         let hud_view = HudOverlayView::new(mtm, local);
         this.addSubview(&hud_view);
 
-        // 3. Build vector overlays and native frosted NSVisualEffectView HUD capsules.
-        let hud = build_hud_elements(mtm, &this, &hud_view);
+        // 3. Build vector overlays, native frosted HUD capsules, and empty-state drop zone.
+        let on_open_cb = Rc::clone(this.ivars().on_event.get().expect("on_event initialized"));
+        let hud = build_hud_elements(mtm, &this, &hud_view, move || on_open_cb(ViewportEvent::OpenPhoto));
 
         let _ = this.ivars().metal_view.set(metal_view);
         let _ = this.ivars().metal_layer.set(metal_layer);
@@ -580,6 +589,23 @@ impl ViewportView {
     /// Updates HUD state and redraws reticle, frosted capsules, and Split Compare handle.
     pub fn update_hud(&self, hud_state: ViewportHudState) {
         *self.ivars().state.borrow_mut() = Some(hud_state);
+        self.layout_hud();
+    }
+
+    /// Shows the clean empty-state drop zone when no photograph is open yet (with optional status text).
+    pub fn show_empty_state(&self, status_text: Option<&str>, busy: bool) {
+        *self.ivars().state.borrow_mut() = None;
+        if let Some(hud) = self.ivars().hud.get() {
+            let sub = status_text.unwrap_or("Drop a RAW, DNG, HEIC, JPEG, PNG, or TIFF here");
+            hud.empty_status_label.setStringValue(&NSString::from_str(sub));
+            if let Some(msg) = status_text.filter(|_| busy) {
+                hud.telemetry_dot.set_tone(StatusTone::Busy);
+                hud.telemetry_label.setStringValue(&NSString::from_str(msg));
+                hud.telemetry_pill.setHidden(false);
+            } else {
+                hud.telemetry_pill.setHidden(true);
+            }
+        }
         self.layout_hud();
     }
 
@@ -700,15 +726,50 @@ impl ViewportView {
         let Some(hud) = self.ivars().hud.get() else {
             return;
         };
-        // Clone state and drop RefCell borrow immediately before touching AppKit views!
-        let state_opt = self.ivars().state.borrow().clone();
-        let Some(st) = state_opt else {
-            return;
-        };
-
         let bounds = self.bounds();
         let vw = bounds.size.width.max(1.0);
         let vh = bounds.size.height.max(1.0);
+
+        // Clone state and drop RefCell borrow immediately before touching AppKit views!
+        let state_opt = self.ivars().state.borrow().clone();
+        let Some(st) = state_opt else {
+            let card_w = 360.0_f64.min((vw - 32.0).max(240.0));
+            let card_h = 196.0;
+            hud.empty_card.setHidden(false);
+            hud.empty_card.setFrame(CGRect::new(
+                CGPoint::new(((vw - card_w) * 0.5).round(), ((vh - card_h) * 0.5).round()),
+                CGSize::new(card_w, card_h),
+            ));
+            hud.zoom_pill.setHidden(true);
+            hud.split_left_pill.setHidden(true);
+            hud.split_right_pill.setHidden(true);
+            if !hud.telemetry_pill.isHidden() {
+                hud.telemetry_label.sizeToFit();
+                let lbl_w = hud.telemetry_label.frame().size.width.ceil().clamp(60.0, (vw - 64.0).max(60.0));
+                let pill_h = 26.0;
+                let pill_w = 24.0 + lbl_w + 12.0;
+                hud.telemetry_pill.setFrame(CGRect::new(
+                    CGPoint::new(HUD_MARGIN, (vh - HUD_MARGIN - pill_h).max(HUD_MARGIN)),
+                    CGSize::new(pill_w, pill_h),
+                ));
+                hud.telemetry_dot
+                    .setFrame(CGRect::new(CGPoint::new(10.0, (pill_h - 7.0) * 0.5), CGSize::new(7.0, 7.0)));
+                hud.telemetry_label
+                    .setFrame(CGRect::new(CGPoint::new(22.0, (pill_h - 15.0) * 0.5), CGSize::new(lbl_w, 15.0)));
+            }
+            disable_ca_actions(|| {
+                for node in &hud.reticles {
+                    node.root.setHidden(true);
+                }
+                hud.split_line_shadow.setHidden(true);
+                hud.split_line.setHidden(true);
+                hud.split_handle.setHidden(true);
+            });
+            return;
+        };
+
+        hud.empty_card.setHidden(true);
+        hud.telemetry_pill.setHidden(false);
 
         let geom = ViewportGeometry {
             view_w: vw as f32,
@@ -823,7 +884,12 @@ impl ViewportView {
     }
 }
 
-fn build_hud_elements(mtm: MainThreadMarker, parent: &NSView, hud_view: &HudOverlayView) -> HudElements {
+fn build_hud_elements(
+    mtm: MainThreadMarker,
+    parent: &NSView,
+    hud_view: &HudOverlayView,
+    on_open_photo: impl Fn() + 'static,
+) -> HudElements {
     let root = hud_view.layer().expect("hud_view wantsLayer");
 
     // 1. Pool of up to 16 crisp numbered rangefinder reticles (index 0 = classic #E55A2B orange,
@@ -955,6 +1021,58 @@ fn build_hud_elements(mtm: MainThreadMarker, parent: &NSView, hud_view: &HudOver
     split_right_pill.setHidden(true);
     parent.addSubview(&split_right_pill);
 
+    // 6. Centered native empty-state drop zone shown when no photograph is open yet.
+    let card_w = 360.0;
+    let card_h = 196.0;
+    let empty_card = NSView::initWithFrame(NSView::alloc(mtm), CGRect::new(CGPoint::ZERO, CGSize::new(card_w, card_h)));
+    empty_card.setWantsLayer(true);
+    if let Some(layer) = empty_card.layer() {
+        layer.setCornerRadius(14.0);
+        layer.setBackgroundColor(Some(&cg_color([0.11, 0.12, 0.15, 0.92])));
+        layer.setBorderWidth(1.0);
+        layer.setBorderColor(Some(&cg_color([1.0, 1.0, 1.0, 0.12])));
+    }
+    if let Some(sym) = sf_symbol_image("photo.on.rectangle.angled", 32.0, weight_regular(), "Open Photo") {
+        let icon_view = NSImageView::initWithFrame(
+            NSImageView::alloc(mtm),
+            CGRect::new(CGPoint::new((card_w - 44.0) * 0.5, 134.0), CGSize::new(44.0, 36.0)),
+        );
+        icon_view.setImage(Some(&sym));
+        icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        icon_view.setContentTintColor(Some(&color_secondary_label()));
+        empty_card.addSubview(&icon_view);
+    }
+    let empty_title = make_semantic_label(
+        mtm,
+        "Open a Photograph",
+        &font_ui(15.5, weight_semibold()),
+        &color_label(),
+        NSTextAlignment::Center,
+    );
+    empty_title.setFrame(CGRect::new(CGPoint::new(16.0, 102.0), CGSize::new(card_w - 32.0, 22.0)));
+    empty_card.addSubview(&empty_title);
+
+    let empty_status_label = make_semantic_label(
+        mtm,
+        "Drop a RAW, DNG, HEIC, JPEG, PNG, or TIFF here",
+        &font_ui(11.5, weight_regular()),
+        &color_secondary_label(),
+        NSTextAlignment::Center,
+    );
+    empty_status_label.setFrame(CGRect::new(CGPoint::new(16.0, 74.0), CGSize::new(card_w - 32.0, 20.0)));
+    empty_card.addSubview(&empty_status_label);
+
+    let (empty_open_btn, empty_open_action) = make_push_button(
+        mtm,
+        CGRect::new(CGPoint::new((card_w - 156.0) * 0.5, 28.0), CGSize::new(156.0, 30.0)),
+        "Open Photo… (⌘O)",
+        NSControlSize::Regular,
+        on_open_photo,
+    );
+    empty_open_btn.setBezelColor(Some(&color_accent()));
+    empty_card.addSubview(&empty_open_btn);
+    parent.addSubview(&empty_card);
+
     HudElements {
         reticles,
         split_line_shadow,
@@ -967,6 +1085,10 @@ fn build_hud_elements(mtm: MainThreadMarker, parent: &NSView, hud_view: &HudOver
         zoom_label,
         split_left_pill,
         split_right_pill,
+        empty_card,
+        empty_status_label,
+        _empty_open_btn: empty_open_btn,
+        _empty_open_action: empty_open_action,
     }
 }
 

@@ -37,7 +37,7 @@ pub struct Cli {
 /// Supported ErisCamera CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Render a single photo (or the built-in Studio HDR Sample) headless on Metal/GPU.
+    /// Render a single photograph headless on Metal/GPU.
     Render(RenderArgs),
 
     /// Batch-render every supported photo in a directory with shared optical settings.
@@ -133,6 +133,10 @@ pub enum Command {
 
     /// Render a headless 2× Retina verification snapshot of the macOS dark instrument UI.
     Snapshot {
+        /// Optional input photograph path to render inside the snapshot.
+        #[arg(long)]
+        photo: Option<PathBuf>,
+
         /// Destination PNG path.
         #[arg(short, long, default_value = "eriscamera-snapshot.png")]
         output: PathBuf,
@@ -218,7 +222,6 @@ pub enum DepthArg {
     L,
     H,
     Synthetic,
-    Studio,
 }
 
 impl From<DepthArg> for DepthEngineChoice {
@@ -230,7 +233,6 @@ impl From<DepthArg> for DepthEngineChoice {
             DepthArg::L => Self::DepthPro2(DepthModelVariant::Large),
             DepthArg::H => Self::DepthPro2(DepthModelVariant::Huge),
             DepthArg::Synthetic => Self::Synthetic,
-            DepthArg::Studio => Self::StudioSynthetic,
         }
     }
 }
@@ -378,7 +380,7 @@ pub struct OpticalCliArgs {
     #[arg(long, value_enum, default_value_t = MappingArg::EquivMag)]
     pub mapping: MappingArg,
 
-    /// Depth estimation backend (`auto`, `s`, `b`, `l`, `h`, `synthetic`, `studio`).
+    /// Depth estimation backend (`auto`, `s`, `b`, `l`, `h`, `synthetic`).
     #[arg(long, value_enum, default_value_t = DepthArg::Auto)]
     pub depth: DepthArg,
 
@@ -451,20 +453,8 @@ pub struct OpticalCliArgs {
 /// Arguments for `eriscamera render`.
 #[derive(Debug, Clone, Args)]
 pub struct RenderArgs {
-    /// Input photo path (RAW/DNG/HEIC/JPEG/PNG/TIFF/WebP). Omit when passing `--studio-sample`.
-    pub input: Option<PathBuf>,
-
-    /// Render the built-in procedural HDR Studio Sample scene instead of a file on disk.
-    #[arg(long)]
-    pub studio_sample: bool,
-
-    /// Studio sample width in pixels (used with `--studio-sample`).
-    #[arg(long, default_value_t = 1440)]
-    pub studio_width: u32,
-
-    /// Studio sample height in pixels (used with `--studio-sample`).
-    #[arg(long, default_value_t = 960)]
-    pub studio_height: u32,
+    /// Input photo path (RAW/DNG/HEIC/JPEG/PNG/TIFF/WebP).
+    pub input: PathBuf,
 
     /// Output file path.
     #[arg(short, long)]
@@ -564,16 +554,20 @@ pub fn run_command(command: Command) -> Result<(), String> {
             Ok(())
         }
         Command::Models(args) => cmd_models(args),
-        Command::Snapshot { output, lens, aperture, picker, filter } => {
+        Command::Snapshot { photo, output, lens, aperture, picker, filter } => {
             if picker {
                 let active = if lens.eq_ignore_ascii_case("bypass") || lens.eq_ignore_ascii_case("none") {
                     None
                 } else {
                     Some(lens.as_str())
                 };
-                crate::snapshot::render_lens_picker_snapshot(&output, active, filter.as_deref())
+                crate::snapshot::render_lens_picker_snapshot(photo.as_deref(), &output, active, filter.as_deref())
             } else {
-                crate::snapshot::render_app_snapshot(&output, &lens, aperture)
+                let photo_path = photo.as_deref().ok_or_else(|| {
+                    "provide --photo <PATH> for main-window snapshot (or pass --picker for the lens library contact sheet)"
+                        .to_string()
+                })?;
+                crate::snapshot::render_app_snapshot(photo_path, &output, &lens, aperture)
             }
         }
         Command::ImportLens { file, save, output } => cmd_import_lens(&file, save, output.as_deref()),
@@ -792,24 +786,13 @@ fn build_engine_for_cli(opts: &OpticalCliArgs) -> ErisCameraEngine {
 }
 
 fn cmd_render(args: RenderArgs) -> Result<(), String> {
-    if !args.studio_sample && args.input.is_none() {
-        return Err("provide an input photo path or pass --studio-sample".to_string());
-    }
     // Validate lens ID early before initializing Metal or loading files.
     let _ = resolve_lens_arg(&args.optical.lens)?;
 
     let wall = Instant::now();
     let mut engine = build_engine_for_cli(&args.optical);
     let depth_choice: DepthEngineChoice = args.optical.depth.into();
-
-    let mut session = if args.studio_sample {
-        engine
-            .load_studio_sample_session(args.studio_width.max(64), args.studio_height.max(64))
-            .map_err(|e| e.to_string())?
-    } else {
-        let input = args.input.as_ref().expect("checked input presence");
-        engine.load_photo_session(input, depth_choice).map_err(|e| e.to_string())?
-    };
+    let mut session = engine.load_photo_session(&args.input, depth_choice).map_err(|e| e.to_string())?;
 
     apply_optical_args(&mut session, &args.optical)?;
 
@@ -1223,7 +1206,7 @@ mod tests {
         .expect("parse full render args");
 
         let Some(Command::Render(r)) = cli.command else { panic!("expected Render command") };
-        assert_eq!(r.input, Some(PathBuf::from("shot.arw")));
+        assert_eq!(r.input, PathBuf::from("shot.arw"));
         assert_eq!(r.output, PathBuf::from("out.jpg"));
         assert_eq!(r.optical.lens, "helios-44-2-58");
         assert_eq!(r.optical.aperture, Some(2.0));
@@ -1396,13 +1379,50 @@ mod tests {
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
     }
 
+    fn make_cli_test_session(engine: &ErisCameraEngine) -> PhotoSession {
+        let img = eriscamera_image::LinearRgbImage::zeros(128, 96, ColorSpace::LinearSrgb);
+        let metadata = eriscamera_image::PhotoMetadata {
+            width: 128,
+            height: 96,
+            focal_length_mm: Some(50.0),
+            focal_length_35mm_equiv: Some(50.0),
+            f_number: Some(1.4),
+            exposure_time_s: None,
+            iso: None,
+            camera_make: None,
+            camera_model: None,
+            lens_model: None,
+            orientation: eriscamera_image::Orientation::Normal,
+            is_raw: false,
+            format_label: "JPEG".to_string(),
+        };
+        let depth = eriscamera_depth::DepthMap::from_meters(
+            128,
+            96,
+            vec![2.0_f32; 128 * 96],
+            128.0,
+            eriscamera_depth::FocalSource::Exif,
+            "Test",
+            0.0,
+        );
+        PhotoSession::new(
+            eriscamera_core::next_photo_id(),
+            None,
+            "test.jpg".to_string(),
+            eriscamera_image::DecodedPhoto { image: img, metadata },
+            depth,
+            false,
+            &engine.config,
+        )
+    }
+
     #[test]
     fn parse_advanced_lab_cli_flags_and_resolve_exotic_and_erislens_files() {
         // 1. Parse --extra-focus, --unconstrained, and negative --hypercentric flags.
         let cli = Cli::try_parse_from([
             "eriscamera",
             "render",
-            "--studio-sample",
+            "photo.dng",
             "-o",
             "lab.jpg",
             "--lens",
@@ -1418,15 +1438,16 @@ mod tests {
         .expect("parse advanced lab render args");
 
         let Some(Command::Render(r)) = cli.command else { panic!("expected Render command") };
+        assert_eq!(r.input, PathBuf::from("photo.dng"));
         assert_eq!(r.optical.lens, "einstein-grav-50");
         assert_eq!(r.optical.aperture, Some(0.15));
         assert!(r.optical.unconstrained);
         assert_eq!(r.optical.extra_focus, Some(vec![1.25, 4.5, 9.0]));
         assert_eq!(r.optical.hypercentric, Some(-0.65));
 
-        // 2. Apply optical args onto a studio session and verify unconstrained f/0.15, multi-focus, & perspective warp.
-        let mut engine = ErisCameraEngine::default();
-        let mut session = engine.load_studio_sample_session(128, 96).expect("studio sample");
+        // 2. Apply optical args onto a session and verify unconstrained f/0.15, multi-focus, & perspective warp.
+        let engine = ErisCameraEngine::default();
+        let mut session = make_cli_test_session(&engine);
         apply_optical_args(&mut session, &r.optical).expect("apply advanced args");
         assert!(session.unconstrained_aperture);
         assert!((session.f_stop - 0.15).abs() < 1e-4, "expected unconstrained f/0.15, got {}", session.f_stop);
@@ -1482,7 +1503,7 @@ mod tests {
         // Verify `--ideal-materials` toggles `session.realistic_materials` (default true -> false).
         assert!(session.realistic_materials, "realistic_materials should default to true");
         let ideal_cli =
-            Cli::try_parse_from(["eriscamera", "render", "--studio-sample", "--ideal-materials", "-o", "ideal.jpg"])
+            Cli::try_parse_from(["eriscamera", "render", "photo.dng", "--ideal-materials", "-o", "ideal.jpg"])
                 .expect("parse --ideal-materials");
         let Some(Command::Render(ir)) = ideal_cli.command else { panic!("expected Render command") };
         assert!(ir.optical.ideal_materials);
@@ -1557,11 +1578,11 @@ mod tests {
 
     #[test]
     fn parse_banner_and_lens_3d_subcommand_and_run_lens_3d() {
-        // 1. `eriscamera render --studio-sample --banner --lens blackhole-quad-50 -o out.jpg`
+        // 1. `eriscamera render photo.dng --banner --lens blackhole-quad-50 -o out.jpg`
         let render_cli = Cli::try_parse_from([
             "eriscamera",
             "render",
-            "--studio-sample",
+            "photo.dng",
             "--banner",
             "--lens",
             "blackhole-quad-50",
@@ -1570,14 +1591,14 @@ mod tests {
         ])
         .expect("parse render --banner");
         let Some(Command::Render(r)) = render_cli.command else { panic!("expected Render command") };
-        assert!(r.studio_sample);
+        assert_eq!(r.input, PathBuf::from("photo.dng"));
         assert!(r.optical.banner);
         assert_eq!(r.optical.lens, "blackhole-quad-50");
         assert_eq!(r.output, PathBuf::from("out.jpg"));
 
         // Propagates `--banner` into PhotoSession::show_lens_banner (true when set, false when omitted).
-        let mut engine = ErisCameraEngine::default();
-        let mut session = engine.load_studio_sample_session(128, 96).expect("studio sample");
+        let engine = ErisCameraEngine::default();
+        let mut session = make_cli_test_session(&engine);
         apply_optical_args(&mut session, &r.optical).expect("apply --banner");
         assert!(session.show_lens_banner);
         let mut no_banner_opts = r.optical.clone();

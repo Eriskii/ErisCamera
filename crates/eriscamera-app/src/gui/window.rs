@@ -265,20 +265,6 @@ fn install_main_menu(
             }),
         );
     }
-    {
-        let w = Rc::downgrade(ctrl);
-        add_item(
-            &file_menu,
-            "Open Studio HDR Sample",
-            "s",
-            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-            Box::new(move || {
-                if let Some(c) = w.upgrade() {
-                    c.handle_ui_action(UiAction::LoadStudioSample);
-                }
-            }),
-        );
-    }
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     {
         let w = Rc::downgrade(ctrl);
