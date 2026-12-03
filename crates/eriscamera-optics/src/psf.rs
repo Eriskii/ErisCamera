@@ -13,7 +13,15 @@ use crate::spectral::{SpectralTarget, WAVELENGTHS_NM, luminance, spectral_weight
 use crate::trace::{PreparedLens, Ray3, distortion_curve, find_chief_ray_ep_y};
 
 /// Current binary serialization format version for `LensPsfAtlas`.
-pub const PSF_ATLAS_VERSION: u32 = 3;
+pub const PSF_ATLAS_VERSION: u32 = 5;
+
+const fn default_realistic_materials() -> bool {
+    true
+}
+
+const fn default_unit_rgb() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
 
 /// Plastic-constant R2 low-discrepancy quasi-random sequence constants (`1/g`, `1/g^2` where `g^3 = g + 1`).
 const R2_ALPHA_X: f64 = 0.754_877_666_246_692_7;
@@ -54,6 +62,12 @@ pub struct PsfAtlasConfig {
     pub rays_per_wavelength: usize,
     /// Target linear RGB gamut for CIE D65 spectral accumulation (default `LinearDisplayP3`).
     pub spectral_target: SpectralTarget,
+    /// When `true` (default), ray tracing integrates real Beer-Lambert spectral absorption and
+    /// volumetric Mie scattering through optical media (e.g. liquid cheddar tint & dairy haze,
+    /// melted mozzarella milky diffusion, water aqua absorption). When `false`, every medium
+    /// behaves as an idealized lossless dielectric (refractive index only).
+    #[serde(default = "default_realistic_materials")]
+    pub realistic_materials: bool,
 }
 
 impl Default for PsfAtlasConfig {
@@ -64,7 +78,27 @@ impl Default for PsfAtlasConfig {
             num_defocus: 11,
             rays_per_wavelength: 4096,
             spectral_target: SpectralTarget::LinearDisplayP3,
+            realistic_materials: true,
         }
+    }
+}
+
+/// Ray-traced bulk spectral transmission and volumetric scattering summary for a lens.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MaterialOpticalResponse {
+    /// Exact ray-traced Beer-Lambert linear RGB throughput `[r, g, b]` in `(0, 1]`.
+    pub tint_rgb: [f32; 3],
+    /// Volumetric Mie scattering haze fraction `1 - exp(-mean_tau_s)` in `0.0..=1.0`.
+    pub haze: f32,
+    /// Weighted linear RGB tint of multiple-scattered subsurface glow.
+    pub scatter_tint_rgb: [f32; 3],
+    /// Minimum volumetric subsurface diffusion blur radius on the sensor in millimeters (`0.0` for clear media).
+    pub blur_mm: f32,
+}
+
+impl Default for MaterialOpticalResponse {
+    fn default() -> Self {
+        Self { tint_rgb: [1.0, 1.0, 1.0], haze: 0.0, scatter_tint_rgb: [1.0, 1.0, 1.0], blur_mm: 0.0 }
     }
 }
 
@@ -139,6 +173,21 @@ pub struct LensPsfAtlas {
     /// Lateral chromatic aberration override exported for GPU radial channel scaling (`-2.0..=2.0`).
     #[serde(default)]
     pub lateral_ca: f32,
+    /// Whether this atlas was traced with physical material absorption & Mie scattering enabled.
+    #[serde(default = "default_realistic_materials")]
+    pub realistic_materials: bool,
+    /// Ray-traced Beer-Lambert bulk linear RGB transmission tint (`[1, 1, 1]` when ideal/lossless).
+    #[serde(default = "default_unit_rgb")]
+    pub material_tint_rgb: [f32; 3],
+    /// Volumetric Mie scattering haze fraction (`0.0` for clear glass/air, up to `~0.92` for thick cheese).
+    #[serde(default)]
+    pub material_haze: f32,
+    /// Linear RGB tint of volumetric multiple-scattered subsurface glow.
+    #[serde(default = "default_unit_rgb")]
+    pub material_scatter_tint_rgb: [f32; 3],
+    /// Minimum volumetric subsurface blur radius on sensor (mm) for turbid media (`0.0` when clear).
+    #[serde(default)]
+    pub material_blur_mm: f32,
 }
 
 impl LensPsfAtlas {
@@ -155,6 +204,7 @@ impl LensPsfAtlas {
             num_defocus: self.num_defocus,
             rays_per_wavelength: self.rays_per_wavelength,
             spectral_target: self.spectral_target,
+            realistic_materials: self.realistic_materials,
         };
         Self::compute_cache_key_with_hash(&self.lens_id, self.geometry_hash, self.f_stop, self.focus_distance_m, &cfg)
     }
@@ -205,7 +255,7 @@ impl LensPsfAtlas {
             SpectralTarget::LinearDisplayP3 => 0,
             SpectralTarget::LinearSrgb => 1,
         };
-        hasher.update([target_tag]);
+        hasher.update([target_tag, u8::from(config.realistic_materials)]);
 
         let digest = hasher.finalize();
         let mut hex = String::with_capacity(64);
@@ -274,8 +324,21 @@ pub fn generate_psf_atlas(
     // Measure exact paraxial image height scale at focus_distance_m for centroid offset reporting.
     let paraxial_scale_mm = compute_paraxial_image_scale(lens, &prep_d, &paraxial, focus_distance_m, sensor_z_focus);
 
-    // Measure on-axis in-focus surviving ray count to normalize relative illumination to 1.0 on axis.
+    // Measure on-axis in-focus surviving ray count and physical bulk material transmission/haze.
     let ref_passed = measure_on_axis_passed(&prep_7, &paraxial, &ap, focus_distance_m, sensor_z_focus, rays_per_wl);
+    let mat_resp = if config.realistic_materials {
+        measure_material_response_internal(
+            &prep_7,
+            &paraxial,
+            &weights,
+            &ap,
+            focus_distance_m,
+            sensor_z_focus,
+            rays_per_wl.clamp(128, 512),
+        )
+    } else {
+        MaterialOpticalResponse::default()
+    };
 
     let field_heights: Vec<f32> = (0..num_fields).map(|i| (i as f64 / (num_fields - 1) as f64) as f32).collect();
     let mid_defocus = num_defocus / 2;
@@ -309,6 +372,7 @@ pub fn generate_psf_atlas(
                 rays_per_wl,
                 ref_passed,
                 paraxial_scale_mm,
+                config.realistic_materials,
             )
         })
         .collect();
@@ -361,7 +425,28 @@ pub fn generate_psf_atlas(
         geometry_hash: lens.geometry_hash(),
         field_curvature: lens.aberrations.field_curvature,
         lateral_ca: lens.aberrations.lateral_ca,
+        realistic_materials: config.realistic_materials,
+        material_tint_rgb: mat_resp.tint_rgb,
+        material_haze: mat_resp.haze,
+        material_scatter_tint_rgb: mat_resp.scatter_tint_rgb,
+        material_blur_mm: mat_resp.blur_mm,
     }
+}
+
+/// Computes the physical ray-traced Beer-Lambert spectral tint, volumetric Mie haze fraction,
+/// and subsurface blur floor for `lens` at `(f_stop, focus_distance_m)`.
+pub fn measure_lens_material_response(
+    lens: &LensPrescription,
+    f_stop: f64,
+    focus_distance_m: f64,
+    spectral_target: SpectralTarget,
+) -> MaterialOpticalResponse {
+    let paraxial = lens.analyze_paraxial();
+    let ap = lens.aperture_trace_params(&paraxial, f_stop);
+    let sensor_z_focus = lens.sensor_z_mm_at_fstop(focus_distance_m, ap.eff_f);
+    let prep_7 = PreparedLens::new(lens, &WAVELENGTHS_NM);
+    let weights = spectral_weights(spectral_target);
+    measure_material_response_internal(&prep_7, &paraxial, &weights, &ap, focus_distance_m, sensor_z_focus, 256)
 }
 
 /// Traces a single arbitrary polychromatic 7-wavelength PSF slice at the requested
@@ -433,6 +518,7 @@ pub fn trace_single_psf_diopters(
         n_rays,
         ref_passed,
         paraxial_scale_mm,
+        false,
     )
 }
 
@@ -496,6 +582,93 @@ fn measure_on_axis_passed(
     (passed * 7).max(1) as f64
 }
 
+fn measure_material_response_internal(
+    prep_7: &PreparedLens,
+    paraxial: &ParaxialAnalysis,
+    weights: &[[f32; 3]; 7],
+    ap: &ApertureTraceParams,
+    focus_distance_m: f64,
+    sensor_z_focus: f64,
+    rays_per_wl: usize,
+) -> MaterialOpticalResponse {
+    if !prep_7.has_material_optics() {
+        return MaterialOpticalResponse::default();
+    }
+    let r_sample = ap.trace_r_ep * 1.38;
+    let is_inf = !focus_distance_m.is_finite() || focus_distance_m > 1e5;
+    let d_mm = if is_inf { 0.0 } else { focus_distance_m * 1000.0 };
+    let obj_z = paraxial.entrance_pupil_z_mm - d_mm;
+    let z_start = prep_7.infinity_ray_z_start_mm();
+
+    let mut trans_rgb = [0.0_f64; 3];
+    let mut ideal_rgb = [0.0_f64; 3];
+    let mut tau_sum = 0.0_f64;
+    let mut scatter_tint_sum = [0.0_f64; 3];
+    let mut hit_count = 0usize;
+
+    for (wl_idx, w) in weights.iter().enumerate() {
+        for k in 0..rays_per_wl {
+            let (dx, dy) = r2_concentric_disk(k, wl_idx);
+            let px = r_sample * dx;
+            let py = r_sample * dy;
+            let ray = if is_inf {
+                Ray3::new([px, py, z_start], [0.0, 0.0, 1.0])
+            } else {
+                Ray3::new([0.0, 0.0, obj_z], [px, py, d_mm])
+            };
+            let seed = ((wl_idx as u64) << 32) ^ (k as u64) ^ 0x4d61_7452_6573_7021;
+            if let Some(hit) = prep_7.trace_fast_with_materials(
+                ray,
+                wl_idx,
+                ap.stop_radius,
+                ap.open_fraction,
+                sensor_z_focus,
+                true,
+                seed,
+            ) {
+                hit_count += 1;
+                for c in 0..3 {
+                    let wc = f64::from(w[c]);
+                    ideal_rgb[c] += wc;
+                    trans_rgb[c] += wc * hit.transmittance;
+                    scatter_tint_sum[c] += hit.scatter_tint_sum[c];
+                }
+                tau_sum += hit.scatter_tau;
+            }
+        }
+    }
+
+    if hit_count == 0 {
+        return MaterialOpticalResponse::default();
+    }
+
+    let mut tint_rgb = [1.0_f32; 3];
+    for c in 0..3 {
+        if ideal_rgb[c] > 1e-9 {
+            tint_rgb[c] = (trans_rgb[c] / ideal_rgb[c]).clamp(0.02, 1.0) as f32;
+        }
+    }
+
+    let mean_tau = tau_sum / hit_count as f64;
+    let haze = if mean_tau > 1e-4 { (1.0 - (-mean_tau).exp()).clamp(0.0, 0.92) as f32 } else { 0.0 };
+    let scatter_tint_rgb = if tau_sum > 1e-9 {
+        [
+            (scatter_tint_sum[0] / tau_sum).clamp(0.05, 1.0) as f32,
+            (scatter_tint_sum[1] / tau_sum).clamp(0.05, 1.0) as f32,
+            (scatter_tint_sum[2] / tau_sum).clamp(0.05, 1.0) as f32,
+        ]
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+    let blur_mm = if haze > 0.015 {
+        (0.36 * haze * (paraxial.efl_mm.abs() as f32 / 50.0).clamp(0.6, 1.8)).clamp(0.0, 0.60)
+    } else {
+        0.0
+    };
+
+    MaterialOpticalResponse { tint_rgb, haze, scatter_tint_rgb, blur_mm }
+}
+
 /// Deterministic 2D Gaussian pair (Box-Muller from quasi-random R2 sequence) for physical Airy-core floor.
 #[inline]
 fn deterministic_gaussian_2d(wl_idx: usize, ray_idx: usize) -> (f64, f64) {
@@ -525,6 +698,7 @@ fn trace_slice_internal(
     rays_per_wl: usize,
     ref_passed: f64,
     paraxial_scale_mm: f64,
+    realistic_materials: bool,
 ) -> PsfSlice {
     let inv_focus = if focus_distance_m.is_finite() && focus_distance_m > 1e-6 { 1.0 / focus_distance_m } else { 0.0 };
     let inv_obj = inv_focus - defocus_diopters;
@@ -567,18 +741,29 @@ fn trace_slice_internal(
     let ab = lens.aberrations;
     let ab_active = !ab.is_neutral();
 
-    // Store surviving hits: (x_mm, y_mm, wl_idx, px_n, py_n)
-    let mut hits: Vec<(f64, f64, u8, f32, f32)> = Vec::with_capacity(rays_per_wl * 4);
+    // Store surviving hits: (x_mm, y_mm, wl_idx, px_n, py_n, transmittance, scattered)
+    let mut hits: Vec<(f64, f64, u8, f32, f32, f32, bool)> = Vec::with_capacity(rays_per_wl * 4);
     let mut sum_lum = 0.0_f64;
     let mut sum_y_lum = 0.0_f64;
     let mut sum_x_lum = 0.0_f64;
+    let mut ballistic_count = 0usize;
+    let mut ballistic_sum_lum = 0.0_f64;
+    let mut ballistic_sum_x = 0.0_f64;
+    let mut ballistic_sum_y = 0.0_f64;
 
     let wl_lum: [f64; 7] = std::array::from_fn(|i| luminance(weights[i], spectral_target) as f64);
 
-    for wl_idx in 0..7 {
+    // Pure-vacuum black-hole / achromatic lenses have strictly identical ray trajectories across
+    // all 7 wavelengths (General Relativity equivalence principle). Trace a single 560 nm band
+    // instead of 7 redundant passes for an exact 7× speedup with identical D65 white balance.
+    let achromatic_fast =
+        prep_7.is_achromatic(realistic_materials) && ab.loca.abs() < 1e-6 && ab.lateral_ca.abs() < 1e-6;
+    let wl_range = if achromatic_fast { 3..4 } else { 0..7 };
+
+    for wl_idx in wl_range {
         // Physical Airy-disk core Gaussian sigma: 0.42 * lambda_mm * N.
         let sigma_airy_mm = 0.42 * (WAVELENGTHS_NM[wl_idx] * 1e-6) * eff_n_airy;
-        let lum_w = wl_lum[wl_idx];
+        let lum_w = if achromatic_fast { 1.0 } else { wl_lum[wl_idx] };
 
         for k in 0..rays_per_wl {
             let (dx, dy) = r2_concentric_disk(k, wl_idx);
@@ -595,14 +780,32 @@ fn trace_slice_internal(
                 Ray3::new([0.0, obj_y, obj_z], [px_ep, py_ep - obj_y, d_mm])
             };
 
-            if let Some(hit) = prep_7.trace_fast(ray, wl_idx, ap.stop_radius, ap.open_fraction, sensor_z) {
+            let ray_seed =
+                ((wl_idx as u64) << 40) ^ ((k as u64) << 8) ^ ((field_h.to_bits() ^ defocus_diopters.to_bits()) & 0xff);
+            if let Some(hit) = prep_7.trace_fast_with_materials(
+                ray,
+                wl_idx,
+                ap.stop_radius,
+                ap.open_fraction,
+                sensor_z,
+                realistic_materials,
+                ray_seed,
+            ) {
                 let (gx, gy) = deterministic_gaussian_2d(wl_idx, k);
                 let hx = hit.sensor_xy[0] + gx * sigma_airy_mm;
                 let hy = hit.sensor_xy[1] + gy * sigma_airy_mm;
-                hits.push((hx, hy, wl_idx as u8, px_n as f32, py_n as f32));
-                sum_lum += lum_w;
-                sum_x_lum += hx * lum_w;
-                sum_y_lum += hy * lum_w;
+                let tr = if realistic_materials { hit.transmittance.max(1e-4) } else { 1.0 };
+                hits.push((hx, hy, wl_idx as u8, px_n as f32, py_n as f32, tr as f32, hit.scattered));
+                let w_eff = lum_w * tr;
+                sum_lum += w_eff;
+                sum_x_lum += hx * w_eff;
+                sum_y_lum += hy * w_eff;
+                if !hit.scattered {
+                    ballistic_count += 1;
+                    ballistic_sum_lum += w_eff;
+                    ballistic_sum_x += hx * w_eff;
+                    ballistic_sum_y += hy * w_eff;
+                }
             }
         }
     }
@@ -612,7 +815,7 @@ fn trace_slice_internal(
     if ab_active && ab.cats_eye_boost > 1.0 && field_h > 0.05 && hits.len() > 8 {
         let mut py_min = f64::INFINITY;
         let mut py_max = f64::NEG_INFINITY;
-        for &(_, _, _, _, py_n) in &hits {
+        for &(_, _, _, _, py_n, _, _) in &hits {
             let py = py_n as f64;
             py_min = py_min.min(py);
             py_max = py_max.max(py);
@@ -621,16 +824,26 @@ fn trace_slice_internal(
         let py_half = (0.5 * (py_max - py_min)).max(1e-6);
         let keep_frac = (1.0 - 0.38 * (ab.cats_eye_boost as f64 - 1.0) * field_h * field_h).max(0.18);
         let py_limit = py_half * keep_frac;
-        hits.retain(|&(_, _, _, _, py_n)| ((py_n as f64) - py_mid).abs() <= py_limit);
+        hits.retain(|&(_, _, _, _, py_n, _, _)| ((py_n as f64) - py_mid).abs() <= py_limit);
 
         sum_lum = 0.0;
         sum_x_lum = 0.0;
         sum_y_lum = 0.0;
-        for &(hx, hy, wl_u8, _, _) in &hits {
-            let lw = wl_lum[wl_u8 as usize];
+        ballistic_count = 0;
+        ballistic_sum_lum = 0.0;
+        ballistic_sum_x = 0.0;
+        ballistic_sum_y = 0.0;
+        for &(hx, hy, wl_u8, _, _, tr, scattered) in &hits {
+            let lw = (if achromatic_fast { 1.0 } else { wl_lum[wl_u8 as usize] }) * f64::from(tr);
             sum_lum += lw;
             sum_x_lum += hx * lw;
             sum_y_lum += hy * lw;
+            if !scattered {
+                ballistic_count += 1;
+                ballistic_sum_lum += lw;
+                ballistic_sum_x += hx * lw;
+                ballistic_sum_y += hy * lw;
+            }
         }
     }
 
@@ -653,12 +866,35 @@ fn trace_slice_internal(
         };
     }
 
-    // Center the PSF box on the luminance centroid (preserve sagittal x = 0 symmetry on axis).
-    let mut cx = if field_h < 1e-6 { 0.0 } else { sum_x_lum / sum_lum };
-    let mut cy = if field_h < 1e-6 { 0.0 } else { sum_y_lum / sum_lum };
+    // In weakly-scattering media (>= 20% ballistic rays, e.g. thin-shell engineered cheese optics),
+    // size the local 31x31 bokeh kernel box and centroid to the ballistic geometric PSF so the
+    // small wide-angle Mie scattering tail does not inflate `half_extent_mm` and crush the bokeh
+    // disc scale; wide-angle Mie diffuse haze is integrated globally by the GPU glare/post passes.
+    // In thick turbid media (< 20% ballistic), size directly to the full multiple-scattered cloud.
+    let use_ballistic_core = ballistic_count * 5 >= hits.len() && ballistic_sum_lum > 1e-12;
 
-    // Determine physical half-extent covering 99.5% of surviving ray energy with a small border pad.
-    let mut dists: Vec<f64> = hits.iter().map(|&(hx, hy, ..)| (hx - cx).abs().max((hy - cy).abs())).collect();
+    // Center the PSF box on the luminance centroid (preserve sagittal x = 0 symmetry on axis).
+    let mut cx = if field_h < 1e-6 {
+        0.0
+    } else if use_ballistic_core {
+        ballistic_sum_x / ballistic_sum_lum
+    } else {
+        sum_x_lum / sum_lum
+    };
+    let mut cy = if field_h < 1e-6 {
+        0.0
+    } else if use_ballistic_core {
+        ballistic_sum_y / ballistic_sum_lum
+    } else {
+        sum_y_lum / sum_lum
+    };
+
+    // Determine physical half-extent covering 99.5% of core ray energy with a small border pad.
+    let mut dists: Vec<f64> = hits
+        .iter()
+        .filter(|&&(_, _, _, _, _, _, scattered)| !use_ballistic_core || !scattered)
+        .map(|&(hx, hy, ..)| (hx - cx).abs().max((hy - cy).abs()))
+        .collect();
     let idx_995 = ((dists.len() - 1) as f64 * 0.995) as usize;
     let (_, &mut r_995_init, _) = dists.select_nth_unstable_by(idx_995, |a, b| a.total_cmp(b));
 
@@ -668,7 +904,9 @@ fn trace_slice_internal(
         let ab_scale = r_995_init.max(0.08);
         let mut p_sum_x = 0.0_f64;
         let mut p_sum_y = 0.0_f64;
-        for (hx, hy, wl_u8, px_n, py_n) in &mut hits {
+        let mut p_bal_x = 0.0_f64;
+        let mut p_bal_y = 0.0_f64;
+        for (hx, hy, wl_u8, px_n, py_n, tr, scattered) in &mut hits {
             let px_f = *px_n as f64;
             let py_f = *py_n as f64;
             let r_p2 = (px_f * px_f + py_f * py_f).min(1.5);
@@ -697,16 +935,24 @@ fn trace_slice_internal(
             }
             *hx += dx_ab;
             *hy += dy_ab;
-            let lum_w = wl_lum[*wl_u8 as usize];
+            let lum_w = (if achromatic_fast { 1.0 } else { wl_lum[*wl_u8 as usize] }) * f64::from(*tr);
             p_sum_x += *hx * lum_w;
             p_sum_y += *hy * lum_w;
+            if !*scattered {
+                p_bal_x += *hx * lum_w;
+                p_bal_y += *hy * lum_w;
+            }
         }
         if field_h >= 1e-6 {
-            cx = p_sum_x / sum_lum;
-            cy = p_sum_y / sum_lum;
+            cx = if use_ballistic_core { p_bal_x / ballistic_sum_lum } else { p_sum_x / sum_lum };
+            cy = if use_ballistic_core { p_bal_y / ballistic_sum_lum } else { p_sum_y / sum_lum };
         }
         dists.clear();
-        dists.extend(hits.iter().map(|&(hx, hy, ..)| (hx - cx).abs().max((hy - cy).abs())));
+        dists.extend(
+            hits.iter()
+                .filter(|&&(_, _, _, _, _, _, scattered)| !use_ballistic_core || !scattered)
+                .map(|&(hx, hy, ..)| (hx - cx).abs().max((hy - cy).abs())),
+        );
         let (_, &mut r_995_pert, _) = dists.select_nth_unstable_by(idx_995, |a, b| a.total_cmp(b));
         (r_995_pert * 1.08).max(0.008)
     } else {
@@ -718,7 +964,7 @@ fn trace_slice_internal(
     let inv_span = 1.0 / (2.0 * base_half_extent_mm);
     let k_f = kernel_size as f64;
 
-    for &(hx, hy, wl_u8, _, _) in &hits {
+    for &(hx, hy, wl_u8, _, _, tr, _) in &hits {
         let u = ((hx - cx) * inv_span + 0.5) * k_f - 0.5;
         let v = ((hy - cy) * inv_span + 0.5) * k_f - 0.5;
 
@@ -726,13 +972,13 @@ fn trace_slice_internal(
         let iy = v.floor() as isize;
         let fx = (u - ix as f64) as f32;
         let fy = (v - iy as f64) as f32;
-        let w = weights[wl_u8 as usize];
+        let w = if achromatic_fast { [1.0_f32, 1.0, 1.0] } else { weights[wl_u8 as usize] };
 
         let taps = [
-            (ix, iy, (1.0 - fx) * (1.0 - fy)),
-            (ix + 1, iy, fx * (1.0 - fy)),
-            (ix, iy + 1, (1.0 - fx) * fy),
-            (ix + 1, iy + 1, fx * fy),
+            (ix, iy, (1.0 - fx) * (1.0 - fy) * tr),
+            (ix + 1, iy, fx * (1.0 - fy) * tr),
+            (ix, iy + 1, (1.0 - fx) * fy * tr),
+            (ix + 1, iy + 1, fx * fy * tr),
         ];
 
         for (tx, ty, tw) in taps {
@@ -776,7 +1022,8 @@ fn trace_slice_internal(
         }
     }
 
-    let raw_mech = (hits.len() as f64 / ref_passed.max(1.0)).clamp(0.0, 1.0);
+    let effective_hits = if achromatic_fast { (hits.len() * 7) as f64 } else { hits.len() as f64 };
+    let raw_mech = (effective_hits / ref_passed.max(1.0)).clamp(0.0, 1.0);
     let transmittance = (raw_mech * chief_exit_dz * chief_exit_dz).clamp(0.0, 1.0) as f32;
     let y_paraxial = (paraxial_scale_mm * scale_corr) * field_h;
     let centroid_offset_mm = if field_h < 1e-6 { 0.0 } else { (cy - y_paraxial) as f32 };

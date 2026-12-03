@@ -362,19 +362,138 @@ impl SceneBuilder {
         segs: usize,
         style: LineStyle,
     ) {
-        if segs < 3 || !radius.is_finite() || radius <= 1e-4 {
+        self.push_ellipse_ring(center, u_axis, v_axis, radius, radius, segs, style);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_ellipse_ring(
+        &mut self,
+        center: Vec3,
+        u_axis: Vec3,
+        v_axis: Vec3,
+        r_u: f64,
+        r_v: f64,
+        segs: usize,
+        style: LineStyle,
+    ) {
+        if segs < 3 || !r_u.is_finite() || !r_v.is_finite() || r_u <= 1e-4 || r_v <= 1e-4 {
             return;
         }
         let point_at = |k: usize| -> Vec3 {
             let a = TAU * (k as f64 / segs as f64);
             let (sa, ca) = a.sin_cos();
-            add3(center, add3(scale3(u_axis, radius * ca), scale3(v_axis, radius * sa)))
+            add3(center, add3(scale3(u_axis, r_u * ca), scale3(v_axis, r_v * sa)))
         };
         let mut prev = point_at(0);
         for k in 1..=segs {
             let cur = point_at(k % segs);
             self.push_segment(prev, cur, style);
             prev = cur;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_arc_ring(
+        &mut self,
+        center: Vec3,
+        u_axis: Vec3,
+        v_axis: Vec3,
+        r_u: f64,
+        r_v: f64,
+        a0: f64,
+        a1: f64,
+        segs: usize,
+        style: LineStyle,
+    ) {
+        if segs == 0 || !r_u.is_finite() || !r_v.is_finite() || r_u <= 1e-4 || r_v <= 1e-4 {
+            return;
+        }
+        let point_at = |k: usize| -> Vec3 {
+            let t = k as f64 / segs as f64;
+            let a = a0 + (a1 - a0) * t;
+            let (sa, ca) = a.sin_cos();
+            add3(center, add3(scale3(u_axis, r_u * ca), scale3(v_axis, r_v * sa)))
+        };
+        let mut prev = point_at(0);
+        for k in 1..=segs {
+            let cur = point_at(k);
+            self.push_segment(prev, cur, style);
+            prev = cur;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_doppler_ring(
+        &mut self,
+        center: Vec3,
+        pro_axis: Vec3,
+        ortho_axis: Vec3,
+        r_pro: f64,
+        r_ortho: f64,
+        segs: usize,
+        pro_col: [u8; 4],
+        retro_col: [u8; 4],
+        pro_width: f32,
+        retro_width: f32,
+        layer: i8,
+    ) {
+        if segs < 6 || !r_pro.is_finite() || !r_ortho.is_finite() || r_pro <= 1e-4 || r_ortho <= 1e-4 {
+            return;
+        }
+        let point_at = |a: f64| -> Vec3 {
+            let (sa, ca) = a.sin_cos();
+            add3(center, add3(scale3(pro_axis, r_pro * ca), scale3(ortho_axis, r_ortho * sa)))
+        };
+        let lerp_u8 =
+            |a: u8, b: u8, t: f64| -> u8 { (a as f64 + (b as f64 - a as f64) * t).round().clamp(0.0, 255.0) as u8 };
+
+        let mut prev = point_at(0.0);
+        for k in 0..segs {
+            let a0 = TAU * (k as f64 / segs as f64);
+            let a1 = TAU * ((k + 1) as f64 / segs as f64);
+            let cur = point_at(a1);
+            let am = 0.5 * (a0 + a1);
+            // Smooth relativistic Doppler beaming: +pro_axis (cos = +1) blazes bright warm-gold,
+            // -pro_axis (cos = -1) dims into cool retrograde amber/violet.
+            let beam = (0.5 + 0.5 * am.cos()).powf(1.35);
+            let col = [
+                lerp_u8(retro_col[0], pro_col[0], beam),
+                lerp_u8(retro_col[1], pro_col[1], beam),
+                lerp_u8(retro_col[2], pro_col[2], beam),
+                lerp_u8(retro_col[3], pro_col[3], beam),
+            ];
+            let width = retro_width + (pro_width - retro_width) * (beam as f32);
+            self.push_segment(prev, cur, LineStyle::new(col, width, layer));
+            prev = cur;
+        }
+    }
+
+    fn push_arrow_3d(&mut self, start: Vec3, tip: Vec3, head_len: f64, head_radius: f64, style: LineStyle) {
+        let delta = sub3(tip, start);
+        let total_len = len3(delta);
+        if !total_len.is_finite() || total_len <= 1e-5 {
+            return;
+        }
+        let dir = scale3(delta, 1.0 / total_len);
+        self.push_subdivided_segment(start, tip, (total_len * 0.25).max(0.6), style);
+
+        let eff_head = head_len.min(total_len * 0.45).max(0.2);
+        let base_center = sub3(tip, scale3(dir, eff_head));
+        let (u, v) = orthonormal_basis_from_normal(dir);
+        let head_style = LineStyle::new(style.color, (style.width * 0.95).max(0.8), style.layer);
+        let n_fins = 4usize;
+        let mut ring_pts = [[0.0_f64; 3]; 4];
+        for (k, pt) in ring_pts.iter_mut().enumerate() {
+            let a = TAU * (k as f64 / n_fins as f64);
+            let (sa, ca) = a.sin_cos();
+            *pt = add3(base_center, add3(scale3(u, head_radius * ca), scale3(v, head_radius * sa)));
+            self.push_segment(tip, *pt, head_style);
+        }
+        // Subtle cone base ring + filled triangular facets for unmistakable 3D silhouette at all angles.
+        for k in 0..n_fins {
+            let p0 = ring_pts[k];
+            let p1 = ring_pts[(k + 1) % n_fins];
+            self.push_tri(tip, p0, p1, style.color, style.layer);
         }
     }
 
@@ -575,55 +694,9 @@ fn draw_lens_3d_scene(pixmap: &mut Pixmap, lens: &LensPrescription, f_stop: f64,
 
     // Compute exact physical 3D bounding cube of the optical assembly (glass, stop, black holes, sensor)
     // for CAD corner axis dimension markers (`W`, `H`, `L` in mm).
-    let mut bx_min = -sensor_half_w;
-    let mut bx_max = sensor_half_w;
-    let mut by_min = -sensor_half_h;
-    let mut by_max = sensor_half_h;
-    let mut bz_min = z_lo.min(sensor_z);
-    let mut bz_max = z_hi.max(sensor_z);
-
-    for (i, surf) in lens.surfaces.iter().enumerate() {
-        let zv = z_positions[i];
-        let r = surf.semi_diameter_mm.abs();
-        match surf.kind {
-            SurfaceKind::Refract { .. } if !surf.glass.is_air() || i > 0 => {
-                bx_min = bx_min.min(-r);
-                bx_max = bx_max.max(r);
-                by_min = by_min.min(-r);
-                by_max = by_max.max(r);
-                let z_edge = zv + eval_sag_clamped(surf.kind, r);
-                bz_min = bz_min.min(zv).min(z_edge);
-                bz_max = bz_max.max(zv).max(z_edge);
-            }
-            SurfaceKind::Stop => {
-                bx_min = bx_min.min(-r);
-                bx_max = bx_max.max(r);
-                by_min = by_min.min(-r);
-                by_max = by_max.max(r);
-                bz_min = bz_min.min(zv);
-                bz_max = bz_max.max(zv);
-            }
-            SurfaceKind::Field(field) => {
-                if field.kind == FieldKind::GravitationalWell {
-                    bx_min = bx_min.min(field.offset_x_mm);
-                    bx_max = bx_max.max(field.offset_x_mm);
-                    by_min = by_min.min(field.offset_y_mm);
-                    by_max = by_max.max(field.offset_y_mm);
-                } else {
-                    bx_min = bx_min.min(field.offset_x_mm - r);
-                    bx_max = bx_max.max(field.offset_x_mm + r);
-                    by_min = by_min.min(field.offset_y_mm - r);
-                    by_max = by_max.max(field.offset_y_mm + r);
-                }
-                bz_min = bz_min.min(zv);
-                bz_max = bz_max.max(zv + surf.thickness_mm.max(0.0));
-            }
-            SurfaceKind::Refract { .. } => {}
-        }
-    }
-
+    let dim_cube = compute_dim_cube(lens, &z_positions, sensor_z, sensor_half_w, sensor_half_h, z_lo, z_hi);
+    let bh_layout = compute_bh_assembly_layout(lens, &field_groups);
     let show_dims = pixmap.width() >= 320 && pixmap.height() >= 220;
-    let dim_cube = DimCube { x_min: bx_min, x_max: bx_max, y_min: by_min, y_max: by_max, z_min: bz_min, z_max: bz_max };
 
     // Compute exact projected 2D bounding box across glass, stop, off-axis black holes, fields, and sensor.
     let mut u_min = f64::INFINITY;
@@ -682,9 +755,9 @@ fn draw_lens_3d_scene(pixmap: &mut Pixmap, lens: &LensPrescription, f_stop: f64,
             let SurfaceKind::Field(field) = lens.surfaces[idx].kind else {
                 continue;
             };
-            if field.kind == FieldKind::GravitationalWell {
-                let r_core = black_hole_core_radius(field);
-                let halo = r_core * 2.75;
+            if field.kind.is_black_hole() {
+                let r_core = black_hole_core_radius_in_assembly(field, bh_layout);
+                let halo = r_core * if bh_layout.is_dense() { 2.15 } else { 2.85 };
                 let bx = field.offset_x_mm;
                 let by = field.offset_y_mm;
                 let bz = group.z_mid;
@@ -694,6 +767,12 @@ fn draw_lens_3d_scene(pixmap: &mut Pixmap, lens: &LensPrescription, f_stop: f64,
                             include_pt([bx + sx * halo, by + sy * halo, bz + sz * halo]);
                         }
                     }
+                }
+                if field.kind.supports_spin() || field.effective_spin().abs() > 1e-3 {
+                    let (spin_dir, _) = kerr_spin_and_prograde_axes(field);
+                    let tip_r = r_core * 3.15;
+                    include_pt(add3([bx, by, bz], scale3(spin_dir, tip_r)));
+                    include_pt(sub3([bx, by, bz], scale3(spin_dir, r_core * 2.0)));
                 }
             } else {
                 let r = lens.surfaces[idx].semi_diameter_mm.abs().max(1.0);
@@ -754,7 +833,7 @@ fn draw_lens_3d_scene(pixmap: &mut Pixmap, lens: &LensPrescription, f_stop: f64,
     }
 
     // 3. 3D open-air optical force fields (black holes, GRIN, vortex, prism, acoustic waves).
-    emit_optical_field_groups(&mut scene, lens, &field_groups);
+    emit_optical_field_groups(&mut scene, lens, &field_groups, bh_layout);
 
     // 4. 3D polygonal iris aperture stop.
     if let Some(stop_idx) = lens.stop_index() {
@@ -798,6 +877,66 @@ fn draw_lens_3d_scene(pixmap: &mut Pixmap, lens: &LensPrescription, f_stop: f64,
     if show_dims {
         draw_dimension_labels(pixmap, &mapper, &dim_cube, &basis);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_dim_cube(
+    lens: &LensPrescription,
+    z_positions: &[f64],
+    sensor_z: f64,
+    sensor_half_w: f64,
+    sensor_half_h: f64,
+    z_lo: f64,
+    z_hi: f64,
+) -> DimCube {
+    let mut bx_min = -sensor_half_w;
+    let mut bx_max = sensor_half_w;
+    let mut by_min = -sensor_half_h;
+    let mut by_max = sensor_half_h;
+    let mut bz_min = z_lo.min(sensor_z);
+    let mut bz_max = z_hi.max(sensor_z);
+
+    for (i, surf) in lens.surfaces.iter().enumerate() {
+        let zv = z_positions[i];
+        let r = surf.semi_diameter_mm.abs();
+        match surf.kind {
+            SurfaceKind::Refract { .. } if !surf.glass.is_air() || i > 0 => {
+                bx_min = bx_min.min(-r);
+                bx_max = bx_max.max(r);
+                by_min = by_min.min(-r);
+                by_max = by_max.max(r);
+                let z_edge = zv + eval_sag_clamped(surf.kind, r);
+                bz_min = bz_min.min(zv).min(z_edge);
+                bz_max = bz_max.max(zv).max(z_edge);
+            }
+            SurfaceKind::Stop => {
+                bx_min = bx_min.min(-r);
+                bx_max = bx_max.max(r);
+                by_min = by_min.min(-r);
+                by_max = by_max.max(r);
+                bz_min = bz_min.min(zv);
+                bz_max = bz_max.max(zv);
+            }
+            SurfaceKind::Field(field) => {
+                if field.kind.is_black_hole() {
+                    bx_min = bx_min.min(field.offset_x_mm);
+                    bx_max = bx_max.max(field.offset_x_mm);
+                    by_min = by_min.min(field.offset_y_mm);
+                    by_max = by_max.max(field.offset_y_mm);
+                } else {
+                    bx_min = bx_min.min(field.offset_x_mm - r);
+                    bx_max = bx_max.max(field.offset_x_mm + r);
+                    by_min = by_min.min(field.offset_y_mm - r);
+                    by_max = by_max.max(field.offset_y_mm + r);
+                }
+                bz_min = bz_min.min(zv);
+                bz_max = bz_max.max(zv + surf.thickness_mm.max(0.0));
+            }
+            SurfaceKind::Refract { .. } => {}
+        }
+    }
+
+    DimCube { x_min: bx_min, x_max: bx_max, y_min: by_min, y_max: by_max, z_min: bz_min, z_max: bz_max }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1502,13 +1641,122 @@ fn emit_iris_stop(
     }
 }
 
-fn black_hole_core_radius(field: OpticalField) -> f64 {
-    (field.softening_mm.abs() * 0.9).clamp(1.8, 5.5)
+#[derive(Clone, Copy)]
+struct BhAssemblyLayout {
+    total_bh_count: usize,
+    min_neighbor_dist_mm: Option<f64>,
+    max_bh_strength: f64,
 }
 
-fn emit_optical_field_groups(scene: &mut SceneBuilder, lens: &LensPrescription, groups: &[FieldGroup]) {
+impl BhAssemblyLayout {
+    #[inline]
+    fn is_dense(self) -> bool {
+        self.total_bh_count >= 12
+    }
+}
+
+/// Exact Reissner-Nordström critical shadow radius ratio `b_RN(q) / b_Schw` in `[0.72, 1.0]`.
+#[inline]
+fn rn_shadow_scale(q: f64) -> f64 {
+    let q_clamped = q.abs().clamp(0.0, 1.0);
+    let q2 = q_clamped * q_clamped;
+    let x_ph = 0.5 * (3.0 + (9.0 - 8.0 * q2).max(0.0).sqrt());
+    let denom = (x_ph * x_ph - 2.0 * x_ph + q2).max(1e-9).sqrt();
+    let b_rn = (x_ph * x_ph) / denom;
+    let b_schw = 3.0 * 3.0_f64.sqrt();
+    (b_rn / b_schw).clamp(0.72, 1.0)
+}
+
+/// Returns `(spin_dir, prograde_dir)` orthonormal 3D unit vectors in the XY plane for a spinning
+/// Kerr / Kerr-Newman black hole (`param = 0°` => `+Y` spin axis, `+X` prograde equator; both flip
+/// cleanly when `spin < 0`).
+#[inline]
+fn kerr_spin_and_prograde_axes(field: OpticalField) -> (Vec3, Vec3) {
+    let ang = if field.param.is_finite() { field.param.to_radians() } else { 0.0 };
+    let (sn, cs) = ang.sin_cos();
+    let spin_sign = if field.effective_spin() >= 0.0 { 1.0 } else { -1.0 };
+    let spin_dir = [-sn * spin_sign, cs * spin_sign, 0.0];
+    let pro_dir = [cs * spin_sign, sn * spin_sign, 0.0];
+    (spin_dir, pro_dir)
+}
+
+fn compute_bh_assembly_layout(lens: &LensPrescription, groups: &[FieldGroup]) -> BhAssemblyLayout {
+    let mut centers: Vec<Vec3> = Vec::new();
+    let mut max_bh_strength = 0.0_f64;
+
+    for group in groups {
+        for &idx in &group.indices {
+            if let SurfaceKind::Field(field) = lens.surfaces[idx].kind
+                && field.kind.is_black_hole()
+            {
+                centers.push([field.offset_x_mm, field.offset_y_mm, group.z_mid]);
+                max_bh_strength = max_bh_strength.max(field.strength.abs());
+            }
+        }
+    }
+
+    let mut min_dist = f64::INFINITY;
+    for i in 0..centers.len() {
+        for j in (i + 1)..centers.len() {
+            let d = len3(sub3(centers[i], centers[j]));
+            if d.is_finite() && d > 0.1 {
+                min_dist = min_dist.min(d);
+            }
+        }
+    }
+
+    BhAssemblyLayout {
+        total_bh_count: centers.len(),
+        min_neighbor_dist_mm: if min_dist.is_finite() { Some(min_dist) } else { None },
+        max_bh_strength,
+    }
+}
+
+fn black_hole_core_radius(field: OpticalField) -> f64 {
+    let (_, q_sub) = field.subextremal_spin_charge();
+    let charge_scale = if field.kind.supports_charge() || q_sub > 1e-3 { rn_shadow_scale(q_sub) } else { 1.0 };
+    (field.softening_mm.abs() * 0.9).clamp(1.8, 5.5) * charge_scale
+}
+
+fn black_hole_core_radius_in_assembly(field: OpticalField, layout: BhAssemblyLayout) -> f64 {
+    let base = black_hole_core_radius(field);
+    let (_, q_sub) = field.subextremal_spin_charge();
+    let charge_scale = if field.kind.supports_charge() || q_sub > 1e-3 { rn_shadow_scale(q_sub) } else { 1.0 };
+
+    if let Some(d_min) = layout.min_neighbor_dist_mm {
+        let spacing_cap = (d_min * 0.39).clamp(0.50, 5.5);
+        if spacing_cap < base {
+            let mass_rel = if layout.max_bh_strength > 1e-6 {
+                (field.strength.abs() / layout.max_bh_strength).clamp(0.15, 1.0).powf(0.18)
+            } else {
+                1.0
+            };
+            return (spacing_cap * mass_rel * charge_scale).max(0.45);
+        }
+    }
+    base
+}
+
+struct MultiBhGroupInfo<'a> {
+    group: &'a FieldGroup,
+    centers: Vec<Vec3>,
+    primary_field: OpticalField,
+    avg_r: f64,
+    cx: f64,
+    cy: f64,
+}
+
+fn emit_optical_field_groups(
+    scene: &mut SceneBuilder,
+    lens: &LensPrescription,
+    groups: &[FieldGroup],
+    bh_layout: BhAssemblyLayout,
+) {
+    let mut multi_bh_groups: Vec<MultiBhGroupInfo<'_>> = Vec::new();
+
     for group in groups {
         let mut grav_centers: Vec<Vec3> = Vec::new();
+        let mut primary_bh: Option<OpticalField> = None;
 
         for &idx in &group.indices {
             let surf = &lens.surfaces[idx];
@@ -1523,10 +1771,16 @@ fn emit_optical_field_groups(scene: &mut SceneBuilder, lens: &LensPrescription, 
             };
 
             match field.kind {
-                FieldKind::GravitationalWell => {
+                FieldKind::GravitationalWell
+                | FieldKind::KerrBlackHole
+                | FieldKind::ChargedBlackHole
+                | FieldKind::KerrNewmanBlackHole => {
                     let center = [field.offset_x_mm, field.offset_y_mm, group.z_mid];
                     grav_centers.push(center);
-                    emit_black_hole(scene, field, center);
+                    if primary_bh.is_none() {
+                        primary_bh = Some(field);
+                    }
+                    emit_black_hole(scene, field, center, bh_layout);
                 }
                 FieldKind::RadialGrin => emit_radial_grin(scene, field, za, zb, semi),
                 FieldKind::VortexTwist => emit_vortex_twist(scene, field, za, zb, semi),
@@ -1535,84 +1789,531 @@ fn emit_optical_field_groups(scene: &mut SceneBuilder, lens: &LensPrescription, 
             }
         }
 
-        // Visual stage ring / frame connecting multi-black-hole assemblies (e.g. 8-BH quadruplet).
-        if grav_centers.len() >= 2 {
-            emit_multi_black_hole_stage_frame(scene, &grav_centers, group);
+        if grav_centers.len() >= 2
+            && let Some(primary_field) = primary_bh
+        {
+            let inv_n = 1.0 / grav_centers.len() as f64;
+            let cx = grav_centers.iter().map(|c| c[0]).sum::<f64>() * inv_n;
+            let cy = grav_centers.iter().map(|c| c[1]).sum::<f64>() * inv_n;
+            let avg_r =
+                grav_centers.iter().map(|c| ((c[0] - cx).powi(2) + (c[1] - cy).powi(2)).sqrt()).sum::<f64>() * inv_n;
+            multi_bh_groups.push(MultiBhGroupInfo { group, centers: grav_centers, primary_field, avg_r, cx, cy });
         }
     }
+
+    emit_multi_black_hole_stage_frame(scene, &multi_bh_groups);
 }
 
-fn emit_black_hole(scene: &mut SceneBuilder, field: OpticalField, center: Vec3) {
-    let r_core = black_hole_core_radius(field);
-    let r_px = ((r_core * scene.mapper.scale) as f32).max(2.0);
+fn emit_black_hole(scene: &mut SceneBuilder, field: OpticalField, center: Vec3, layout: BhAssemblyLayout) {
+    let r_core = black_hole_core_radius_in_assembly(field, layout);
+    let dense = layout.is_dense();
+    let min_px = if dense { 1.25_f32 } else { 2.0_f32 };
+    let r_px = ((r_core * scene.mapper.scale) as f32).max(min_px);
     let attractive = field.strength >= 0.0;
 
-    // 1. Outer glowing spacetime lensing halo layers.
-    let halo_layers: [(f32, [u8; 4], i8); 3] = if attractive {
-        [(2.55, [132, 68, 246, 26], -4), (1.90, [162, 96, 255, 48], -3), (1.38, [198, 140, 255, 82], -2)]
+    let (a_sub, q_sub) = field.subextremal_spin_charge();
+    let raw_spin = field.effective_spin();
+    let raw_charge = field.effective_charge();
+    let has_spin = field.kind.supports_spin() || raw_spin.abs() > 1e-3;
+    let has_charge = field.kind.supports_charge() || raw_charge > 1e-3;
+    let ring_segs = if dense { 20usize } else { 32usize };
+
+    if has_spin && has_charge {
+        // Kerr-Newman (Spin + Charge): oblate magenta-gold ergosphere + Doppler-brightened accretion +
+        // electric-cyan inner Cauchy ring + cyan field ticks + crisp 3D spin-axis arrow.
+        let spin_mag = 0.28 + 0.72 * a_sub.abs();
+        let q_vis = q_sub.max(0.25);
+        let (spin_dir, pro_dir) = kerr_spin_and_prograde_axes(field);
+        let eq_z = [0.0, 0.0, 1.0];
+
+        // 1. Dual-hue magenta/cyan spacetime lensing halo.
+        let halo_layers: [(f32, [u8; 4], i8); 3] =
+            [(2.45, [186, 88, 232, 26], -4), (1.85, [96, 198, 250, 46], -3), (1.36, [232, 148, 255, 80], -2)];
+        for (mult, col, layer) in halo_layers {
+            scene.push_screen_circle(center, r_px * mult, Some(col), None, layer);
+        }
+
+        // 2. Oblate magenta-gold 3D ergosphere rings (flaring at equator, hugging poles).
+        let r_ergo_eq = r_core * (1.62 + 0.56 * spin_mag);
+        let r_ergo_pol = r_core * (1.10 + 0.12 * (1.0 - spin_mag));
+        scene.push_circle_ring(
+            center,
+            pro_dir,
+            eq_z,
+            r_ergo_eq,
+            ring_segs,
+            LineStyle::new([250, 168, 128, 178], 1.15, 0),
+        );
+        scene.push_ellipse_ring(
+            center,
+            pro_dir,
+            spin_dir,
+            r_ergo_eq,
+            r_ergo_pol,
+            ring_segs,
+            LineStyle::new([228, 114, 238, 162], 1.05, 0),
+        );
+        scene.push_ellipse_ring(
+            center,
+            eq_z,
+            spin_dir,
+            r_ergo_eq,
+            r_ergo_pol,
+            ring_segs,
+            LineStyle::new([246, 152, 168, 142], 0.95, 0),
+        );
+
+        // 3. Doppler-brightened equatorial accretion arc (warm gold prograde vs dimmer violet retrograde).
+        scene.push_doppler_ring(
+            center,
+            pro_dir,
+            eq_z,
+            r_core * 2.18,
+            r_core * 2.18,
+            ring_segs,
+            [255, 238, 178, 245],
+            [168, 92, 214, 102],
+            2.05,
+            0.85,
+            1,
+        );
+
+        // 4. Electric-cyan inner Cauchy / charge rings + subtle cyan electrostatic spokes.
+        let (u_tilt, v_tilt) = orthonormal_basis_from_normal(normalize3(add3(spin_dir, scale3(pro_dir, 0.55))));
+        scene.push_circle_ring(
+            center,
+            pro_dir,
+            eq_z,
+            r_core * 1.38,
+            ring_segs,
+            LineStyle::new([102, 244, 255, 248], 1.40, 1),
+        );
+        scene.push_circle_ring(
+            center,
+            u_tilt,
+            v_tilt,
+            r_core * 1.46,
+            ring_segs,
+            LineStyle::new([108, 246, 255, 228], 1.25, 1),
+        );
+        if !dense {
+            let spoke_style = LineStyle::new([98, 236, 255, 142], 0.85, -1);
+            let r_s0 = r_ergo_eq * 1.06;
+            let r_s1 = r_s0 + r_core * (0.48 + 0.30 * q_vis);
+            for k in 0..8 {
+                let a = TAU * ((k as f64 + 0.5) / 8.0);
+                let (sa, ca) = a.sin_cos();
+                let dir = add3(scale3(pro_dir, ca), scale3(spin_dir, sa));
+                scene.push_segment(add3(center, scale3(dir, r_s0)), add3(center, scale3(dir, r_s1)), spoke_style);
+            }
+        }
+
+        // 5. Pitch-black event horizon + luminous electric-cyan Cauchy rim + magenta-gold outer highlight.
+        scene.push_screen_circle(center, r_px, Some([6, 8, 16, 255]), None, 0);
+        scene.push_screen_circle(center, r_px * 1.04, None, Some(([138, 246, 255, 250], 1.45)), 1);
+        scene.push_screen_circle(center, r_px * 0.96, None, Some(([255, 214, 174, 165], 0.72)), 2);
+
+        // 6. Crisp 3D spin-axis arrow emerging from north & south poles.
+        let arrow_style = LineStyle::new([255, 224, 172, 248], 1.55, 2);
+        let south_tail = sub3(center, scale3(spin_dir, r_core * (1.55 + 0.25 * spin_mag)));
+        let south_pole = sub3(center, scale3(spin_dir, r_core * 0.96));
+        let north_pole = add3(center, scale3(spin_dir, r_core * 0.96));
+        let north_tip = add3(center, scale3(spin_dir, r_core * (2.45 + 0.52 * spin_mag)));
+        scene.push_subdivided_segment(south_tail, south_pole, (r_core * 0.6).max(0.5), arrow_style);
+        scene.push_arrow_3d(north_pole, north_tip, r_core * 0.68, r_core * 0.28, arrow_style);
+    } else if has_spin {
+        // Kerr (Spinning): pitch-black horizon + oblate golden-amber/magenta 3D ergosphere rings +
+        // Doppler-brightened prograde accretion arc + crisp 3D spin-axis arrow.
+        let spin_mag = 0.28 + 0.72 * a_sub.abs();
+        let (spin_dir, pro_dir) = kerr_spin_and_prograde_axes(field);
+        let eq_z = [0.0, 0.0, 1.0];
+
+        // 1. Warm golden-amber glowing lensing halo.
+        let halo_layers: [(f32, [u8; 4], i8); 3] =
+            [(2.55, [232, 120, 48, 28], -4), (1.92, [248, 158, 66, 50], -3), (1.38, [255, 202, 110, 86], -2)];
+        for (mult, col, layer) in halo_layers {
+            scene.push_screen_circle(center, r_px * mult, Some(col), None, layer);
+        }
+
+        // 2. Oblate golden-amber / magenta 3D ergosphere rings.
+        let r_ergo_eq = r_core * (1.64 + 0.58 * spin_mag);
+        let r_ergo_pol = r_core * (1.08 + 0.14 * (1.0 - spin_mag));
+        scene.push_circle_ring(
+            center,
+            pro_dir,
+            eq_z,
+            r_ergo_eq,
+            ring_segs,
+            LineStyle::new([255, 188, 86, 178], 1.15, 0),
+        );
+        scene.push_ellipse_ring(
+            center,
+            pro_dir,
+            spin_dir,
+            r_ergo_eq,
+            r_ergo_pol,
+            ring_segs,
+            LineStyle::new([236, 118, 178, 162], 1.10, 0),
+        );
+        scene.push_ellipse_ring(
+            center,
+            eq_z,
+            spin_dir,
+            r_ergo_eq,
+            r_ergo_pol,
+            ring_segs,
+            LineStyle::new([248, 162, 92, 148], 0.95, 0),
+        );
+
+        // 3. Doppler-brightened prograde accretion arcs (blazing warm white-gold on +pro_dir vs dimmer violet-amber on -pro_dir).
+        scene.push_doppler_ring(
+            center,
+            pro_dir,
+            eq_z,
+            r_core * 2.16,
+            r_core * 2.16,
+            ring_segs,
+            [255, 242, 186, 250],
+            [166, 92, 152, 102],
+            2.20,
+            0.85,
+            1,
+        );
+        scene.push_doppler_ring(
+            center,
+            pro_dir,
+            eq_z,
+            r_core * 2.68,
+            r_core * 2.68,
+            ring_segs,
+            [255, 206, 108, 178],
+            [138, 74, 136, 66],
+            1.30,
+            0.65,
+            0,
+        );
+        // Blazing inner prograde photon-crescent highlight hugging the prograde limb.
+        scene.push_arc_ring(
+            center,
+            pro_dir,
+            eq_z,
+            r_core * 1.48,
+            r_core * 1.48,
+            -1.08,
+            1.08,
+            14,
+            LineStyle::new([255, 246, 206, 248], 1.85, 2),
+        );
+
+        // 4. Pitch-black event horizon sphere + warm golden photon-ring rim.
+        scene.push_screen_circle(center, r_px, Some([6, 4, 10, 255]), None, 0);
+        scene.push_screen_circle(center, r_px * 1.04, None, Some(([255, 214, 128, 248], 1.45)), 1);
+        scene.push_screen_circle(center, r_px * 0.97, None, Some(([255, 244, 212, 175], 0.75)), 2);
+
+        // 5. Crisp 3D spin-axis arrow along ±spin_dir (`±Y` rotated by `field.param`, flipping for negative `spin`).
+        let arrow_style = LineStyle::new([255, 232, 156, 250], 1.65, 2);
+        let south_tail = sub3(center, scale3(spin_dir, r_core * (1.60 + 0.25 * spin_mag)));
+        let south_pole = sub3(center, scale3(spin_dir, r_core * 0.96));
+        let north_pole = add3(center, scale3(spin_dir, r_core * 0.96));
+        let north_tip = add3(center, scale3(spin_dir, r_core * (2.52 + 0.50 * spin_mag)));
+        scene.push_subdivided_segment(south_tail, south_pole, (r_core * 0.6).max(0.5), arrow_style);
+        scene.push_arrow_3d(north_pole, north_tip, r_core * 0.72, r_core * 0.30, arrow_style);
+    } else if has_charge {
+        // Reissner-Nordström (Charged): visibly tighter shadow radius + electric-cyan / ice-blue
+        // 3D Cauchy & photon rings + subtle cyan electrostatic field spokes.
+        let q_vis = q_sub.max(0.25);
+
+        // 1. Electric-cyan / ice-blue lensing halo.
+        let halo_layers: [(f32, [u8; 4], i8); 3] =
+            [(2.50, [28, 174, 244, 26], -4), (1.88, [58, 208, 255, 50], -3), (1.36, [122, 238, 255, 88], -2)];
+        for (mult, col, layer) in halo_layers {
+            scene.push_screen_circle(center, r_px * mult, Some(col), None, layer);
+        }
+
+        // 2. Electric-cyan / ice-blue 3D Cauchy & photon rings.
+        let (u_eq, v_eq) = orthonormal_basis_from_normal([-0.15, 0.96, -0.23]);
+        let (u_pol, v_pol) = orthonormal_basis_from_normal([0.22, -0.18, 0.96]);
+        scene.push_circle_ring(
+            center,
+            u_eq,
+            v_eq,
+            r_core * 1.34,
+            ring_segs,
+            LineStyle::new([192, 252, 255, 245], 1.30, 1),
+        );
+        scene.push_circle_ring(
+            center,
+            u_eq,
+            v_eq,
+            r_core * 2.02,
+            ring_segs,
+            LineStyle::new([102, 238, 255, 232], 1.40, 1),
+        );
+        scene.push_circle_ring(
+            center,
+            u_eq,
+            v_eq,
+            r_core * 2.54,
+            ring_segs,
+            LineStyle::new([64, 198, 252, 122], 0.85, 0),
+        );
+        scene.push_circle_ring(
+            center,
+            u_pol,
+            v_pol,
+            r_core * 1.72,
+            ring_segs,
+            LineStyle::new([136, 244, 255, 186], 1.18, 1),
+        );
+
+        // 3. Subtle 3D cyan electrostatic field spokes radiating symmetrically outward.
+        if !dense {
+            let spoke_style = LineStyle::new([112, 240, 255, 185], 0.98, -1);
+            let r_in = r_core * 1.94;
+            let r_out = r_core * (2.70 + 0.45 * q_vis);
+            // 8 radial spokes in XY plane + 4 out-of-plane axial-diagonal spokes for true 3D readability.
+            for k in 0..8 {
+                let a = TAU * (k as f64 / 8.0);
+                let (sa, ca) = a.sin_cos();
+                let dir = [ca, sa, 0.0];
+                scene.push_segment(add3(center, scale3(dir, r_in)), add3(center, scale3(dir, r_out)), spoke_style);
+            }
+            let diag_dirs: [Vec3; 4] = [
+                normalize3([0.65, 0.0, 0.76]),
+                normalize3([-0.65, 0.0, 0.76]),
+                normalize3([0.0, 0.65, -0.76]),
+                normalize3([0.0, -0.65, -0.76]),
+            ];
+            for dir in diag_dirs {
+                scene.push_segment(add3(center, scale3(dir, r_in)), add3(center, scale3(dir, r_out)), spoke_style);
+            }
+        }
+
+        // 4. Visibly tighter pitch-black event horizon + luminous electric-cyan photon/Cauchy rim.
+        scene.push_screen_circle(center, r_px, Some([4, 10, 18, 255]), None, 0);
+        scene.push_screen_circle(center, r_px * 1.04, None, Some(([152, 248, 255, 250], 1.45)), 1);
+        scene.push_screen_circle(center, r_px * 0.96, None, Some(([218, 254, 255, 182], 0.72)), 2);
     } else {
-        [(2.55, [52, 186, 246, 26], -4), (1.90, [86, 212, 255, 48], -3), (1.38, [142, 232, 255, 82], -2)]
-    };
-    for (mult, col, layer) in halo_layers {
-        scene.push_screen_circle(center, r_px * mult, Some(col), None, layer);
+        // Schwarzschild: classic pitch-black horizon + lavender/violet 3D lensing rings
+        // (or ice-cyan for repulsive negative mass). Streamlined cleanly for dense 40-BH arrays.
+        if dense {
+            let halo_layers: [(f32, [u8; 4], i8); 2] = if attractive {
+                [(2.05, [142, 76, 248, 28], -3), (1.46, [192, 134, 255, 62], -2)]
+            } else {
+                [(2.05, [56, 188, 246, 28], -3), (1.46, [132, 228, 255, 62], -2)]
+            };
+            for (mult, col, layer) in halo_layers {
+                scene.push_screen_circle(center, r_px * mult, Some(col), None, layer);
+            }
+
+            let (u_eq, v_eq) = orthonormal_basis_from_normal([-0.15, 0.96, -0.23]);
+            let (u_pol, v_pol) = orthonormal_basis_from_normal([0.22, -0.18, 0.96]);
+            let (ring_eq_col, ring_pol_col, photon_col) = if attractive {
+                ([214, 162, 255, 195], [182, 128, 255, 145], [238, 208, 255, 242])
+            } else {
+                ([150, 234, 255, 195], [110, 222, 255, 145], [216, 248, 255, 242])
+            };
+
+            scene.push_circle_ring(center, u_eq, v_eq, r_core * 1.78, ring_segs, LineStyle::new(ring_eq_col, 0.95, 1));
+            scene.push_circle_ring(
+                center,
+                u_pol,
+                v_pol,
+                r_core * 1.48,
+                ring_segs,
+                LineStyle::new(ring_pol_col, 0.78, 1),
+            );
+
+            scene.push_screen_circle(center, r_px, Some([6, 4, 12, 255]), None, 0);
+            scene.push_screen_circle(center, r_px * 1.05, None, Some((photon_col, 1.05)), 1);
+        } else {
+            let halo_layers: [(f32, [u8; 4], i8); 3] = if attractive {
+                [(2.55, [132, 68, 246, 26], -4), (1.90, [162, 96, 255, 48], -3), (1.38, [198, 140, 255, 82], -2)]
+            } else {
+                [(2.55, [52, 186, 246, 26], -4), (1.90, [86, 212, 255, 48], -3), (1.38, [142, 232, 255, 82], -2)]
+            };
+            for (mult, col, layer) in halo_layers {
+                scene.push_screen_circle(center, r_px * mult, Some(col), None, layer);
+            }
+
+            let (u_eq, v_eq) = orthonormal_basis_from_normal([-0.15, 0.96, -0.23]);
+            let (u_pol, v_pol) = orthonormal_basis_from_normal([0.22, -0.18, 0.96]);
+
+            let (ring_eq_col, ring_eq_outer_col, ring_pol_col, photon_col) = if attractive {
+                ([218, 166, 255, 220], [156, 98, 248, 118], [188, 134, 255, 168], [240, 212, 255, 248])
+            } else {
+                ([156, 236, 255, 220], [82, 198, 246, 118], [116, 224, 255, 168], [218, 248, 255, 248])
+            };
+
+            scene.push_circle_ring(center, u_eq, v_eq, r_core * 2.10, ring_segs, LineStyle::new(ring_eq_col, 1.35, 1));
+            scene.push_circle_ring(
+                center,
+                u_eq,
+                v_eq,
+                r_core * 2.65,
+                ring_segs,
+                LineStyle::new(ring_eq_outer_col, 0.85, 0),
+            );
+            scene.push_circle_ring(
+                center,
+                u_pol,
+                v_pol,
+                r_core * 1.72,
+                ring_segs,
+                LineStyle::new(ring_pol_col, 1.15, 1),
+            );
+
+            scene.push_screen_circle(center, r_px, Some([6, 4, 12, 255]), None, 0);
+            scene.push_screen_circle(center, r_px * 1.04, None, Some((photon_col, 1.45)), 1);
+            scene.push_screen_circle(center, r_px * 0.98, None, Some(([252, 240, 255, 155], 0.7)), 2);
+        }
     }
-
-    // 2. Two tilted 3D Einstein accretion & geodesic lensing rings (depth-sorted behind & in front of horizon!).
-    let (u_eq, v_eq) = orthonormal_basis_from_normal([-0.15, 0.96, -0.23]);
-    let (u_pol, v_pol) = orthonormal_basis_from_normal([0.22, -0.18, 0.96]);
-
-    let (ring_eq_col, ring_eq_outer_col, ring_pol_col, photon_col) = if attractive {
-        ([218, 166, 255, 220], [156, 98, 248, 118], [188, 134, 255, 168], [240, 212, 255, 248])
-    } else {
-        ([156, 236, 255, 220], [82, 198, 246, 118], [116, 224, 255, 168], [218, 248, 255, 248])
-    };
-
-    scene.push_circle_ring(center, u_eq, v_eq, r_core * 2.10, 32, LineStyle::new(ring_eq_col, 1.35, 1));
-    scene.push_circle_ring(center, u_eq, v_eq, r_core * 2.65, 32, LineStyle::new(ring_eq_outer_col, 0.85, 0));
-    scene.push_circle_ring(center, u_pol, v_pol, r_core * 1.72, 32, LineStyle::new(ring_pol_col, 1.15, 1));
-
-    // 3. Pitch-black event horizon sphere + luminous lavender photon-ring rim.
-    scene.push_screen_circle(center, r_px, Some([6, 4, 12, 255]), None, 0);
-    scene.push_screen_circle(center, r_px * 1.04, None, Some((photon_col, 1.45)), 1);
-    scene.push_screen_circle(center, r_px * 0.98, None, Some(([252, 240, 255, 155], 0.7)), 2);
 }
 
-fn emit_multi_black_hole_stage_frame(scene: &mut SceneBuilder, gravs: &[Vec3], group: &FieldGroup) {
-    let inv_n = 1.0 / gravs.len() as f64;
-    let cx = gravs.iter().map(|c| c[0]).sum::<f64>() * inv_n;
-    let cy = gravs.iter().map(|c| c[1]).sum::<f64>() * inv_n;
-    let stage_center = [cx, cy, group.z_mid];
+fn bh_stage_accent_rgb(field: OpticalField) -> [u8; 3] {
+    let has_spin = field.kind.supports_spin() || field.effective_spin().abs() > 1e-3;
+    let has_charge = field.kind.supports_charge() || field.effective_charge() > 1e-3;
+    if has_spin && has_charge {
+        [232, 148, 248]
+    } else if has_spin {
+        [252, 186, 94]
+    } else if has_charge {
+        [96, 232, 255]
+    } else if field.strength < 0.0 {
+        [102, 222, 255]
+    } else {
+        [176, 124, 255]
+    }
+}
 
-    let avg_r = gravs.iter().map(|c| ((c[0] - cx).powi(2) + (c[1] - cy).powi(2)).sqrt()).sum::<f64>() * inv_n;
+fn same_stage_azimuth_layout(a: &MultiBhGroupInfo<'_>, b: &MultiBhGroupInfo<'_>) -> bool {
+    if a.centers.len() != b.centers.len() {
+        return false;
+    }
+    let mut angs_a: Vec<f64> = a.centers.iter().map(|c| (c[1] - a.cy).atan2(c[0] - a.cx)).collect();
+    let mut angs_b: Vec<f64> = b.centers.iter().map(|c| (c[1] - b.cy).atan2(c[0] - b.cx)).collect();
+    angs_a.sort_by(f64::total_cmp);
+    angs_b.sort_by(f64::total_cmp);
+    angs_a.iter().zip(angs_b.iter()).all(|(x, y)| (x - y).abs() < 0.08)
+}
 
-    // Translucent violet stage orbit ring linking co-located black holes.
-    if avg_r > 1.0 {
-        scene.push_circle_ring(
-            stage_center,
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            avg_r,
-            36,
-            LineStyle::new([168, 112, 255, 118], 1.1, -1),
-        );
+fn emit_multi_black_hole_stage_frame(scene: &mut SceneBuilder, groups: &[MultiBhGroupInfo<'_>]) {
+    if groups.is_empty() {
+        return;
     }
 
-    // Subtle polygon chords connecting black holes ordered around the stage axis.
-    let mut ordered: Vec<(f64, Vec3)> = gravs.iter().map(|&c| ((c[1] - cy).atan2(c[0] - cx), c)).collect();
-    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let chord_style = LineStyle::new([196, 146, 255, 92], 0.95, -1);
-    for (k, &(_, p0)) in ordered.iter().enumerate() {
-        let p1 = ordered[(k + 1) % ordered.len()].1;
-        scene.push_subdivided_segment(p0, p1, 4.0, chord_style);
-    }
+    let max_cluster_r = groups.iter().map(|g| g.avg_r).fold(0.0_f64, f64::max);
 
-    // Faint slab entry/exit boundary rings when the stage spans axial length.
-    if (group.z1 - group.z0).abs() > 1.5 {
-        let r_frame = group.max_semi.max(avg_r);
-        let bound_style = LineStyle::new([146, 92, 242, 58], 0.85, -2);
-        for zv in [group.z0, group.z1] {
-            scene.push_circle_ring([0.0, 0.0, zv], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], r_frame, 32, bound_style);
+    // Cluster consecutive tightly stacked sub-rings of identical radius & angular layout
+    // (e.g. 40-BH Singulux's 3-4 sub-ring outer quadrupole & nested inner 45° octupole cages)
+    // so each stage renders as one sleek architectural cage instead of dozens of overlapping rings.
+    let mut start = 0usize;
+    while start < groups.len() {
+        let mut end = start;
+        while end + 1 < groups.len() {
+            let cur = &groups[end];
+            let next = &groups[end + 1];
+            let gap_z = (next.group.z0 - cur.group.z1).abs();
+            let same_r = (next.avg_r - cur.avg_r).abs() <= 1.5;
+            if gap_z <= 2.0 && same_r && same_stage_azimuth_layout(cur, next) {
+                end += 1;
+            } else {
+                break;
+            }
         }
+
+        let cluster = &groups[start..=end];
+        let first = &cluster[0];
+        let last = &cluster[cluster.len() - 1];
+        let rgb = bh_stage_accent_rgb(first.primary_field);
+        let is_nested_inner = max_cluster_r > 1.0 && first.avg_r < max_cluster_r * 0.75;
+
+        let ring_col = if is_nested_inner {
+            [rgb[0].saturating_add(24), rgb[1].saturating_add(34), rgb[2], 145]
+        } else {
+            [rgb[0], rgb[1], rgb[2], 112]
+        };
+        let chord_col = if is_nested_inner {
+            [rgb[0].saturating_add(30), rgb[1].saturating_add(38), rgb[2], 118]
+        } else {
+            [rgb[0].saturating_add(20), rgb[1].saturating_add(22), rgb[2], 92]
+        };
+        let rail_col = [rgb[0].saturating_add(36), rgb[1].saturating_add(40), rgb[2], 138];
+
+        if cluster.len() == 1 {
+            // Single-ring multi-BH stage (e.g. 4-BH quadrupole): orbit ring + polygon chords (if >= 3) + bounds.
+            let stage_center = [first.cx, first.cy, first.group.z_mid];
+            if first.avg_r > 1.0 {
+                scene.push_circle_ring(
+                    stage_center,
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    first.avg_r,
+                    36,
+                    LineStyle::new(ring_col, 1.1, -1),
+                );
+            }
+            if first.centers.len() >= 3 {
+                let mut ordered: Vec<(f64, Vec3)> =
+                    first.centers.iter().map(|&c| ((c[1] - first.cy).atan2(c[0] - first.cx), c)).collect();
+                ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let chord_style = LineStyle::new(chord_col, 0.95, -1);
+                for (k, &(_, p0)) in ordered.iter().enumerate() {
+                    let p1 = ordered[(k + 1) % ordered.len()].1;
+                    scene.push_subdivided_segment(p0, p1, 4.0, chord_style);
+                }
+            }
+            if (first.group.z1 - first.group.z0).abs() > 1.5 {
+                let r_frame = first.group.max_semi.max(first.avg_r);
+                let bound_style = LineStyle::new([rgb[0], rgb[1], rgb[2], 56], 0.85, -2);
+                for zv in [first.group.z0, first.group.z1] {
+                    scene.push_circle_ring([0.0, 0.0, zv], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], r_frame, 32, bound_style);
+                }
+            }
+        } else {
+            // Stacked multi-sub-ring architectural stage cage: sleek front & rear containment rings,
+            // crisp longitudinal rail struts linking stacked BH stations, and polygon frames for >= 3 stations.
+            let ring_style = LineStyle::new(ring_col, if is_nested_inner { 1.12 } else { 0.96 }, -1);
+            if first.avg_r > 1.0 {
+                for zv in [first.group.z_mid, last.group.z_mid] {
+                    scene.push_circle_ring(
+                        [first.cx, first.cy, zv],
+                        [1.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        first.avg_r,
+                        40,
+                        ring_style,
+                    );
+                }
+            }
+
+            let mut ordered_first: Vec<(f64, Vec3)> =
+                first.centers.iter().map(|&c| ((c[1] - first.cy).atan2(c[0] - first.cx), c)).collect();
+            let mut ordered_last: Vec<(f64, Vec3)> =
+                last.centers.iter().map(|&c| ((c[1] - last.cy).atan2(c[0] - last.cx), c)).collect();
+            ordered_first.sort_by(|a, b| a.0.total_cmp(&b.0));
+            ordered_last.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            // Longitudinal rail struts linking each stacked BH station from stage front to rear.
+            let rail_style = LineStyle::new(rail_col, 1.05, -1);
+            for (&(_, p_start), &(_, p_end)) in ordered_first.iter().zip(ordered_last.iter()) {
+                scene.push_subdivided_segment(p_start, p_end, 3.0, rail_style);
+            }
+
+            // Polygon frame chords at front & rear ONLY for >= 3-station stages (e.g. 45° inner octupole),
+            // never cutting across the central optical beam on 2-BH dipole/quadrupole pairs.
+            if ordered_first.len() >= 3 {
+                let chord_style = LineStyle::new(chord_col, 0.92, -1);
+                for ordered in [&ordered_first, &ordered_last] {
+                    for (k, &(_, p0)) in ordered.iter().enumerate() {
+                        let p1 = ordered[(k + 1) % ordered.len()].1;
+                        scene.push_subdivided_segment(p0, p1, 4.0, chord_style);
+                    }
+                }
+            }
+        }
+
+        start = end + 1;
     }
 }
 
@@ -1853,7 +2554,10 @@ fn emit_sensor_plane(scene: &mut SceneBuilder, sensor_z: f64, half_w: f64, half_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{einstein_grav_50, leica_summilux_35, veselago_meta_50, zeiss_planar_50};
+    use crate::catalog::{
+        einstein_grav_50, kerr_spin_50, leica_summilux_35, reissner_charged_50, singulux_50, veselago_meta_50,
+        zeiss_planar_50,
+    };
 
     fn count_non_bg_pixels(rgba: &[u8], bg: [u8; 4]) -> usize {
         let (chunks, _) = rgba.as_chunks::<4>();
@@ -1971,6 +2675,116 @@ mod tests {
             let out = render_lens_3d_rgba(&degen, f64::NAN, 180, 120, weird_cam);
             assert_eq!(out.len(), 180 * 120 * 4);
             assert!(count_non_bg_pixels(&out, weird_cam.background_rgba) > 100);
+        }
+    }
+
+    #[test]
+    fn kerr_reissner_kerr_newman_and_singulux_40bh_render_distinct_valid_3d_images() {
+        let cam = Lens3dCamera::isometric();
+        let schw = einstein_grav_50();
+        let kerr = kerr_spin_50();
+        let rn = reissner_charged_50();
+        let singulux = singulux_50();
+
+        // Construct a Kerr-Newman (spinning + charged) lens sharing the Double-Gauss host.
+        let mut kn = einstein_grav_50();
+        for s in &mut kn.surfaces {
+            if let SurfaceKind::Field(ref mut f) = s.kind {
+                *f = OpticalField::kerr_newman_black_hole(1.8, 3.5, 0.72, 0.68, 22.0);
+            }
+        }
+
+        // Negative-spin & tilted Kerr variant to verify spin-arrow flip and tilt visually alter output.
+        let mut kerr_retro = kerr.clone();
+        for s in &mut kerr_retro.surfaces {
+            if let SurfaceKind::Field(ref mut f) = s.kind {
+                *f = OpticalField::kerr_black_hole(1.8, 3.5, -0.95, 25.0);
+            }
+        }
+
+        // Verify RN horizon radius is strictly tighter than Schwarzschild of identical softening.
+        let schw_f = OpticalField::gravitational_well(1.8, 3.5);
+        let rn_f = OpticalField::charged_black_hole(1.8, 3.5, 0.92);
+        assert!(
+            black_hole_core_radius(rn_f) < black_hole_core_radius(schw_f) * 0.90,
+            "RN core radius must scale visibly tighter with q=0.92"
+        );
+
+        // Verify 40-BH Singulux core radius stays sleek & non-overlapping (< 1.0 mm vs 2.1 mm sub-ring pitch)
+        // and its CAD bounding cube matches X 88.0mm, Y 88.0mm, Z ~71.1mm!
+        let z_pos = singulux.surface_z_positions();
+        let fg = collect_field_groups(&singulux, &z_pos);
+        let layout = compute_bh_assembly_layout(&singulux, &fg);
+        assert_eq!(layout.total_bh_count, 40);
+        assert!(layout.is_dense());
+        let first_bh = singulux
+            .surfaces
+            .iter()
+            .find_map(|s| match s.kind {
+                SurfaceKind::Field(f) if f.kind.is_black_hole() => Some(f),
+                _ => None,
+            })
+            .expect("singulux must contain black holes");
+        let singulux_r = black_hole_core_radius_in_assembly(first_bh, layout);
+        assert!((0.45..1.0).contains(&singulux_r), "singulux BH core radius should stay sleek: {singulux_r}");
+
+        let paraxial = singulux.analyze_paraxial();
+        let ap = singulux.aperture_trace_params(&paraxial, singulux.max_aperture);
+        let sensor_z = singulux.sensor_z_mm_at_fstop(f64::INFINITY, ap.eff_f);
+        let z_hi = sensor_z.max(singulux.last_surface_z_mm());
+        let dim = compute_dim_cube(&singulux, &z_pos, sensor_z, 18.0, 12.0, 0.0, z_hi);
+        let dx = dim.x_max - dim.x_min;
+        let dy = dim.y_max - dim.y_min;
+        let dz = dim.z_max - dim.z_min;
+        assert!((dx - 88.0).abs() < 1e-6, "Singulux CAD X span expected 88.0mm, got {dx:.3}");
+        assert!((dy - 88.0).abs() < 1e-6, "Singulux CAD Y span expected 88.0mm, got {dy:.3}");
+        assert!((70.2..=71.5).contains(&dz), "Singulux CAD Z span expected ~70.6-71.1mm, got {dz:.3}");
+        assert!(
+            (paraxial.total_track_mm - 71.1).abs() < 0.1,
+            "Singulux paraxial track expected ~71.1mm, got {:.3}",
+            paraxial.total_track_mm
+        );
+
+        // Render RGBA + PNG for every metric family and confirm all outputs are valid and pairwise distinct.
+        let lenses = [
+            ("schwarzschild", &schw),
+            ("kerr", &kerr),
+            ("kerr_retro", &kerr_retro),
+            ("reissner", &rn),
+            ("kerr_newman", &kn),
+            ("singulux_40bh", &singulux),
+        ];
+
+        let mut renders: Vec<(&str, Vec<u8>)> = Vec::with_capacity(lenses.len());
+        for (label, lens) in lenses {
+            let rgba = render_lens_3d_rgba(lens, lens.max_aperture, 420, 260, cam);
+            assert_eq!(rgba.len(), 420 * 260 * 4, "{label} RGBA size mismatch");
+            assert!(count_non_bg_pixels(&rgba, cam.background_rgba) > 2_500, "{label} rendered too few pixels");
+
+            let png = render_lens_3d_png(lens, lens.max_aperture, 360, 240, cam).expect("render BH 3D PNG");
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "{label} PNG signature invalid");
+            let decoder = png::Decoder::new(std::io::Cursor::new(&png));
+            let reader = decoder.read_info().expect("decode BH 3D PNG header");
+            assert_eq!(reader.info().width, 360);
+            assert_eq!(reader.info().height, 240);
+
+            // Compact banner render (140x80) also succeeds cleanly.
+            let banner_bg = [8, 9, 12, 255];
+            let banner = render_lens_3d_iso_rgba(lens, lens.max_aperture, 140, 80, banner_bg);
+            assert_eq!(banner.len(), 140 * 80 * 4);
+            assert!(count_non_bg_pixels(&banner, banner_bg) > 250, "{label} banner too empty");
+
+            renders.push((label, rgba));
+        }
+
+        for i in 0..renders.len() {
+            for j in (i + 1)..renders.len() {
+                assert_ne!(
+                    renders[i].1, renders[j].1,
+                    "3D renders for '{}' and '{}' must be visibly distinct",
+                    renders[i].0, renders[j].0
+                );
+            }
         }
     }
 }

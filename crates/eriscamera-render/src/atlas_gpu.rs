@@ -70,6 +70,10 @@ pub struct GpuPsfAtlas {
     slices_buffer: wgpu::Buffer,
     curves_buffer: wgpu::Buffer,
     spectral_target: SpectralTarget,
+    material_tint_rgb: [f32; 3],
+    material_haze: f32,
+    material_scatter_tint_rgb: [f32; 3],
+    material_blur_mm: f32,
 }
 
 impl GpuPsfAtlas {
@@ -170,6 +174,35 @@ impl GpuPsfAtlas {
             _pad2: 0.0,
         };
 
+        let material_tint_rgb = if atlas.realistic_materials {
+            [
+                sanitize_mat_rgb(atlas.material_tint_rgb[0]),
+                sanitize_mat_rgb(atlas.material_tint_rgb[1]),
+                sanitize_mat_rgb(atlas.material_tint_rgb[2]),
+            ]
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        let material_haze = if atlas.realistic_materials && atlas.material_haze.is_finite() {
+            atlas.material_haze.clamp(0.0, 0.95)
+        } else {
+            0.0
+        };
+        let material_scatter_tint_rgb = if atlas.realistic_materials {
+            [
+                sanitize_mat_rgb(atlas.material_scatter_tint_rgb[0]),
+                sanitize_mat_rgb(atlas.material_scatter_tint_rgb[1]),
+                sanitize_mat_rgb(atlas.material_scatter_tint_rgb[2]),
+            ]
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        let material_blur_mm = if atlas.realistic_materials && atlas.material_blur_mm.is_finite() {
+            atlas.material_blur_mm.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+
         Ok(Self::upload_raw(
             device,
             queue,
@@ -179,6 +212,10 @@ impl GpuPsfAtlas {
             &slices_gpu,
             &curves_gpu,
             atlas.spectral_target,
+            material_tint_rgb,
+            material_haze,
+            material_scatter_tint_rgb,
+            material_blur_mm,
         ))
     }
 
@@ -239,6 +276,10 @@ impl GpuPsfAtlas {
             &slices_gpu,
             &curves_gpu,
             SpectralTarget::LinearDisplayP3,
+            [1.0, 1.0, 1.0],
+            0.0,
+            [1.0, 1.0, 1.0],
+            0.0,
         )
     }
 
@@ -252,6 +293,10 @@ impl GpuPsfAtlas {
         slices_gpu: &[PsfSliceGpu],
         curves_gpu: &[PsfFieldCurveGpu],
         spectral_target: SpectralTarget,
+        material_tint_rgb: [f32; 3],
+        material_haze: f32,
+        material_scatter_tint_rgb: [f32; 3],
+        material_blur_mm: f32,
     ) -> Self {
         let k = header.kernel_size;
         let layers = header.num_fields * header.num_defocus;
@@ -309,7 +354,20 @@ impl GpuPsfAtlas {
             bytemuck::cast_slice(curves_gpu),
         );
 
-        Self { cache_key, header, texture, view, header_buffer, slices_buffer, curves_buffer, spectral_target }
+        Self {
+            cache_key,
+            header,
+            texture,
+            view,
+            header_buffer,
+            slices_buffer,
+            curves_buffer,
+            spectral_target,
+            material_tint_rgb,
+            material_haze,
+            material_scatter_tint_rgb,
+            material_blur_mm,
+        }
     }
 
     /// Deterministic cache key matching [`LensPsfAtlas::cache_key`].
@@ -328,6 +386,30 @@ impl GpuPsfAtlas {
     #[inline]
     pub const fn spectral_target(&self) -> SpectralTarget {
         self.spectral_target
+    }
+
+    /// Ray-traced Beer-Lambert linear RGB transmission tint (`[1, 1, 1]` when lossless).
+    #[inline]
+    pub const fn material_tint_rgb(&self) -> [f32; 3] {
+        self.material_tint_rgb
+    }
+
+    /// Volumetric Mie scattering haze fraction (`0.0` for clear media).
+    #[inline]
+    pub const fn material_haze(&self) -> f32 {
+        self.material_haze
+    }
+
+    /// Linear RGB tint of multiple-scattered subsurface glow.
+    #[inline]
+    pub const fn material_scatter_tint_rgb(&self) -> [f32; 3] {
+        self.material_scatter_tint_rgb
+    }
+
+    /// Minimum volumetric subsurface diffusion blur radius on the sensor in mm (`0.0` when clear).
+    #[inline]
+    pub const fn material_blur_mm(&self) -> f32 {
+        self.material_blur_mm
     }
 
     /// `TextureViewDimension::D2Array` view for shader binding.
@@ -358,6 +440,11 @@ impl GpuPsfAtlas {
 #[inline]
 fn sanitize_psf(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, 60000.0) } else { 0.0 }
+}
+
+#[inline]
+fn sanitize_mat_rgb(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.01, 1.0) } else { 1.0 }
 }
 
 fn create_buffer_with_data(

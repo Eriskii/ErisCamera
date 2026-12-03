@@ -321,7 +321,8 @@ impl ErisCameraEngine {
     /// Returns (or generates & caches) the ray-traced polychromatic PSF atlas for the active lens.
     pub fn atlas_for_session(&mut self, session: &PhotoSession, high_quality: bool) -> Option<Arc<LensPsfAtlas>> {
         let lens = session.active_lens()?;
-        let config = psf_config_for(session.output_color_space, high_quality);
+        let config =
+            psf_config_for_with_materials(session.output_color_space, high_quality, session.realistic_materials);
         Some(self.psf_cache.get_or_build(&lens, session.f_stop, session.focus_distance_m, &config))
     }
 
@@ -333,7 +334,7 @@ impl ErisCameraEngine {
             return self.atlas_for_session(session, false);
         }
         let lens = session.active_lens()?;
-        let config = psf_config_live(session.output_color_space);
+        let config = psf_config_live(session.output_color_space, session.realistic_materials);
         Some(self.psf_cache.get_or_build_live(&lens, session.f_stop, session.focus_distance_m, &config))
     }
 
@@ -515,8 +516,19 @@ impl ErisCameraEngine {
     }
 }
 
-/// Builds a `PsfAtlasConfig` matching the target color gamut and quality tier.
+/// Builds a `PsfAtlasConfig` matching the target color gamut and quality tier with realistic
+/// material optics enabled (`realistic_materials = true`).
 pub fn psf_config_for(color_space: ColorSpace, high_quality: bool) -> PsfAtlasConfig {
+    psf_config_for_with_materials(color_space, high_quality, true)
+}
+
+/// Builds a `PsfAtlasConfig` matching the target color gamut, quality tier, and physical
+/// material optics toggle (`realistic_materials`).
+pub fn psf_config_for_with_materials(
+    color_space: ColorSpace,
+    high_quality: bool,
+    realistic_materials: bool,
+) -> PsfAtlasConfig {
     PsfAtlasConfig {
         kernel_size: 33,
         num_fields: 8,
@@ -526,11 +538,12 @@ pub fn psf_config_for(color_space: ColorSpace, high_quality: bool) -> PsfAtlasCo
             ColorSpace::LinearDisplayP3 => SpectralTarget::LinearDisplayP3,
             ColorSpace::LinearSrgb => SpectralTarget::LinearSrgb,
         },
+        realistic_materials,
     }
 }
 
 /// Builds a snappy `PsfAtlasConfig` for interactive live Lens Editor drags (~15–25ms).
-fn psf_config_live(color_space: ColorSpace) -> PsfAtlasConfig {
+fn psf_config_live(color_space: ColorSpace, realistic_materials: bool) -> PsfAtlasConfig {
     PsfAtlasConfig {
         kernel_size: 27,
         num_fields: 6,
@@ -540,6 +553,7 @@ fn psf_config_live(color_space: ColorSpace) -> PsfAtlasConfig {
             ColorSpace::LinearDisplayP3 => SpectralTarget::LinearDisplayP3,
             ColorSpace::LinearSrgb => SpectralTarget::LinearSrgb,
         },
+        realistic_materials,
     }
 }
 

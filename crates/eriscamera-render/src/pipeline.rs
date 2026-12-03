@@ -31,7 +31,7 @@ struct CocPrepUniformsGpu {
     _pad0: u32,
     focus_count: u32,
     field_curvature: f32,
-    _pad1: f32,
+    material_blur_mm: f32,
     _pad2: f32,
     focus_planes: [[f32; 4]; 4],
 }
@@ -106,9 +106,19 @@ struct OpticalPostUniformsGpu {
     field_warp_param: f32,
 
     focus_count: u32,
-    _pad_post0: u32,
-    _pad_post1: u32,
-    _pad_post2: u32,
+    field_warp_spin: f32,
+    field_warp_charge: f32,
+    material_haze: f32,
+
+    material_tint_r: f32,
+    material_tint_g: f32,
+    material_tint_b: f32,
+    _pad_post0: f32,
+
+    material_scatter_r: f32,
+    material_scatter_g: f32,
+    material_scatter_b: f32,
+    _pad_post1: f32,
 
     focus_planes: [[f32; 4]; 4],
 }
@@ -133,7 +143,7 @@ struct PresentUniformsGpu {
 const _: () = assert!(std::mem::size_of::<CocPrepUniformsGpu>() == 128);
 const _: () = assert!(std::mem::size_of::<BokehUniformsGpu>() == 32);
 const _: () = assert!(std::mem::size_of::<GlareUniformsGpu>() == 32);
-const _: () = assert!(std::mem::size_of::<OpticalPostUniformsGpu>() == 208);
+const _: () = assert!(std::mem::size_of::<OpticalPostUniformsGpu>() == 240);
 const _: () = assert!(std::mem::size_of::<PresentUniformsGpu>() == 48);
 
 struct PhotoGpuTargets {
@@ -1421,6 +1431,16 @@ impl OpticalRenderer {
 
         let skip_optics = params.bypass_lens || matches!(params.view_mode, ViewMode::Bypass | ViewMode::DepthHeatmap);
 
+        let use_realistic_materials = params.realistic_materials && !skip_optics && !params.bypass_lens;
+        let effective_material_blur_mm =
+            if use_realistic_materials { self.psf_atlas.material_blur_mm().max(0.0) } else { 0.0 };
+        let effective_material_haze =
+            if use_realistic_materials { self.psf_atlas.material_haze().clamp(0.0, 0.95) } else { 0.0 };
+        let effective_material_tint =
+            if use_realistic_materials { self.psf_atlas.material_tint_rgb() } else { [1.0, 1.0, 1.0] };
+        let effective_material_scatter =
+            if use_realistic_materials { self.psf_atlas.material_scatter_tint_rgb() } else { [1.0, 1.0, 1.0] };
+
         let coc_u = CocPrepUniformsGpu {
             width: w,
             height: h,
@@ -1436,7 +1456,7 @@ impl OpticalRenderer {
             _pad0: 0,
             focus_count,
             field_curvature,
-            _pad1: 0.0,
+            material_blur_mm: effective_material_blur_mm,
             _pad2: 0.0,
             focus_planes,
         };
@@ -1450,15 +1470,25 @@ impl OpticalRenderer {
             max_rings,
             bypass_lens: u32::from(skip_optics),
         };
+        let (glare_threshold, glare_knee, glare_sigma, glare_radius) = if effective_material_haze > 0.01 {
+            let haze_t = (effective_material_haze * 1.4).min(1.0);
+            let thresh = 0.85 * (1.0 - haze_t);
+            let knee = 0.22_f32.min(thresh * 0.8);
+            let sigma = 5.0 + 3.0 * haze_t;
+            let radius = if haze_t > 0.2 { 16u32 } else { 12u32 };
+            (thresh, knee, sigma, radius)
+        } else {
+            (1.08, 0.22, 5.0, 12u32)
+        };
         let glare_u = GlareUniformsGpu {
             src_width: w,
             src_height: h,
             glare_width: glare_w,
             glare_height: glare_h,
-            threshold: 1.08,
-            knee: 0.22,
-            sigma: 5.0,
-            radius: 12,
+            threshold: glare_threshold,
+            knee: glare_knee,
+            sigma: glare_sigma,
+            radius: glare_radius,
         };
 
         let (view_mode_id, split_x) = match params.view_mode {
@@ -1514,7 +1544,7 @@ impl OpticalRenderer {
         let perspective_warp =
             if params.perspective_warp.is_finite() { params.perspective_warp.clamp(-1.0, 1.0) } else { 0.0 };
         let lateral_ca = if params.lateral_ca.is_finite() { params.lateral_ca.clamp(-2.0, 2.0) } else { 0.0 };
-        let field_warp_kind = if params.field_warp_kind <= 5 { params.field_warp_kind } else { 0 };
+        let field_warp_kind = if params.field_warp_kind <= 8 { params.field_warp_kind } else { 0 };
         let field_warp_strength =
             if params.field_warp_strength.is_finite() { params.field_warp_strength.clamp(-10.0, 10.0) } else { 0.0 };
         let field_warp_cx =
@@ -1524,6 +1554,12 @@ impl OpticalRenderer {
         let field_warp_soft =
             if params.field_warp_softening.is_finite() { params.field_warp_softening.clamp(0.025, 0.8) } else { 0.12 };
         let field_warp_param = if params.field_warp_param.is_finite() { params.field_warp_param } else { 0.0 };
+        let raw_spin = if params.field_warp_spin.is_finite() { params.field_warp_spin.clamp(-1.0, 1.0) } else { 0.0 };
+        let raw_charge =
+            if params.field_warp_charge.is_finite() { params.field_warp_charge.abs().clamp(0.0, 1.0) } else { 0.0 };
+        let sc_norm = raw_spin.hypot(raw_charge);
+        let (field_warp_spin, field_warp_charge) =
+            if sc_norm > 1.0 { (raw_spin / sc_norm, raw_charge / sc_norm) } else { (raw_spin, raw_charge) };
 
         let post_u = OpticalPostUniformsGpu {
             width: w,
@@ -1559,9 +1595,17 @@ impl OpticalRenderer {
             field_warp_soft,
             field_warp_param,
             focus_count,
-            _pad_post0: 0,
-            _pad_post1: 0,
-            _pad_post2: 0,
+            field_warp_spin,
+            field_warp_charge,
+            material_haze: effective_material_haze,
+            material_tint_r: effective_material_tint[0],
+            material_tint_g: effective_material_tint[1],
+            material_tint_b: effective_material_tint[2],
+            _pad_post0: 0.0,
+            material_scatter_r: effective_material_scatter[0],
+            material_scatter_g: effective_material_scatter[1],
+            material_scatter_b: effective_material_scatter[2],
+            _pad_post1: 0.0,
             focus_planes,
         };
 
@@ -1626,8 +1670,8 @@ impl OpticalRenderer {
             cpass.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
-        // Pass 3: Quarter-resolution vintage veiling glare / halation bloom.
-        if !skip_optics && glare_gain > 1e-5 {
+        // Pass 3: Quarter-resolution vintage veiling glare / halation bloom & volumetric Mie haze field.
+        if !skip_optics && (glare_gain > 1e-5 || effective_material_haze > 0.01) {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("pass_glare_blur"),
                 timestamp_writes: None,

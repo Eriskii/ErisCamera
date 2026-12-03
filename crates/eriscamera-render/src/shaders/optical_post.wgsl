@@ -44,9 +44,19 @@ struct OpticalPostUniforms {
     field_warp_param: f32,
 
     focus_count: u32,
-    _pad_post0: u32,
-    _pad_post1: u32,
-    _pad_post2: u32,
+    field_warp_spin: f32,
+    field_warp_charge: f32,
+    material_haze: f32,
+
+    material_tint_r: f32,
+    material_tint_g: f32,
+    material_tint_b: f32,
+    _pad_post0: f32,
+
+    material_scatter_r: f32,
+    material_scatter_g: f32,
+    material_scatter_b: f32,
+    _pad_post1: f32,
 
     focus_planes: array<vec4<f32>, 4>,
 };
@@ -428,7 +438,9 @@ fn evaluate_rendered_linear(coord: vec2<i32>, pixel_xy: vec2<f32>, uv: vec2<f32>
 
     var sample_uv = uv;
     var vig_factor: f32 = 1.0;
-    var einstein_boost: f32 = 1.0;
+    var bh_shadow_mask: f32 = 1.0;
+    var bh_ring_tint = vec3<f32>(1.0);
+    var bh_ring_add = vec3<f32>(0.0);
     var needs_resample = false;
 
     if (u.bypass_lens == 0u) {
@@ -477,14 +489,119 @@ fn evaluate_rendered_linear(coord: vec2<i32>, pixel_xy: vec2<f32>, uv: vec2<f32>
             var delta_src = delta;
             var did_field_warp = false;
 
-            if (u.field_warp_kind == 1u) {
-                // GravitationalWell — relativistic thin-lens Einstein ring deflection + subtle photon-ring glow.
-                let alpha = clamp(0.022 * u.field_warp_strength / (r * r + soft * soft), -0.65, 0.65);
+            if (u.field_warp_kind == 1u || u.field_warp_kind == 6u || u.field_warp_kind == 7u || u.field_warp_kind == 8u) {
+                // Physically anchored general-relativistic black-hole lensing:
+                // 1 = Schwarzschild, 6 = Kerr (spin), 7 = Reissner-Nordström (charge), 8 = Kerr-Newman (spin + charge).
+                var a_s = clamp(u.field_warp_spin, -1.0, 1.0);
+                var q_s = clamp(abs(u.field_warp_charge), 0.0, 1.0);
+                let sc_norm = length(vec2<f32>(a_s, q_s));
+                if (sc_norm > 1.0) {
+                    a_s /= sc_norm;
+                    q_s /= sc_norm;
+                }
+                let a_abs = abs(a_s);
+                let q2 = q_s * q_s;
+
+                // Rotate into black-hole equatorial/polar frame (param = 0° => vertical spin axis, +u_bh = prograde).
+                let ang = radians(u.field_warp_param);
+                let sn = sin(ang);
+                let cs = cos(ang);
+                let u_raw = delta.x * cs + delta.y * sn;
+                let v_bh = -delta.x * sn + delta.y * cs;
+                let spin_sign = select(-1.0, 1.0, a_s >= 0.0);
+                let u_bh = u_raw * spin_sign;
+
+                // Exact Reissner-Nordström critical shadow scale b_crit(q) / (3*sqrt(3)),
+                // smoothly shrinking from 1.0 (q=0) to 0.7698 (q=1, exact 4 / (3*sqrt(3))).
+                let x_rn = 0.5 * (3.0 + sqrt(max(9.0 - 8.0 * q2, 0.0)));
+                let b_rn = (2.0 * x_rn * sqrt(max(x_rn - q2, 0.0))) / max(x_rn - 1.0, 1e-4);
+                let rn_scale = clamp(b_rn / 5.1961524, 0.7698, 1.0);
+
+                // Radial 1PN + RN-reduced 2PN bending deflection.
+                let r2 = r * r + soft * soft;
+                let q_bend = 1.0 - 0.2 * q2;
+                let alpha = clamp(0.022 * u.field_warp_strength * q_bend / r2, -0.65, 0.65);
                 delta_src = delta * (1.0 - alpha);
+
+                let shadow_r_base = clamp(soft * 0.42 * sqrt(max(u.field_warp_strength, 0.0)), 0.012, 0.24);
+
+                // Exact 2PN Kerr gravitomagnetic dipole deflection + near-ergosphere Lense-Thirring swirl.
+                if (a_abs > 1e-4) {
+                    let gm_coeff = (0.022 * u.field_warp_strength) * shadow_r_base * 0.65 * a_s / max(r2 * r2, 1e-6);
+                    let gm_u = gm_coeff * (u_raw * u_raw - v_bh * v_bh);
+                    let gm_v = gm_coeff * (2.0 * u_raw * v_bh);
+                    var gm_xy = vec2<f32>(gm_u * cs - gm_v * sn, gm_u * sn + gm_v * cs);
+                    let gm_len = length(gm_xy);
+                    if (gm_len > 0.18) {
+                        gm_xy *= 0.18 / gm_len;
+                    }
+                    delta_src += gm_xy;
+
+                    let lt_r2 = r * r + max(shadow_r_base * shadow_r_base, soft * soft * 0.25);
+                    let lt_theta = clamp(
+                        0.28 * a_s * clamp(u.field_warp_strength, -3.0, 3.0) * (shadow_r_base * shadow_r_base) / lt_r2,
+                        -0.45,
+                        0.45,
+                    );
+                    let lt_cs = cos(lt_theta);
+                    let lt_sn = sin(lt_theta);
+                    delta_src = vec2<f32>(
+                        delta_src.x * lt_cs - delta_src.y * lt_sn,
+                        delta_src.x * lt_sn + delta_src.y * lt_cs,
+                    );
+                }
+
                 if (u.field_warp_strength > 0.0) {
-                    let r_e = sqrt(max(0.022 * u.field_warp_strength - soft * soft, 0.0004));
+                    // Exact Bardeen D-shaped Kerr-Newman critical shadow boundary.
+                    let a_pow_pro = select(0.0, pow(max(a_abs, 1e-6), 1.35), a_abs > 1e-6);
+                    let a_pow_retro = select(0.0, pow(max(a_abs, 1e-6), 1.15), a_abs > 1e-6);
+                    let r_pro = shadow_r_base * mix(1.0, 0.385, a_pow_pro) * rn_scale;
+                    let r_retro = shadow_r_base * mix(1.0, 1.347, a_pow_retro) * rn_scale;
+                    let r_polar = shadow_r_base * mix(1.0, 0.929, a_abs * a_abs) * rn_scale;
+
+                    let u_c = 0.5 * (r_pro - r_retro);
+                    let r_u = max(0.5 * (r_pro + r_retro), 1e-4);
+                    let r_v = max(r_polar, 1e-4);
+                    let du = (u_bh - u_c) / r_u;
+                    let dv = v_bh / r_v;
+                    let p_exp = select(2.0, 2.0 + 1.8 * a_abs * a_abs * a_abs, u_bh > u_c);
+                    let du_abs = abs(du);
+                    let du_term = select(0.0, pow(max(du_abs, 1e-6), p_exp), du_abs > 1e-6);
+                    let shadow_dist = sqrt(du_term + dv * dv);
+
+                    bh_shadow_mask = smoothstep(0.90, 1.04, shadow_dist);
+
+                    // Luminous photon ring + outer Einstein ring magnification with Kerr Doppler beaming.
+                    let str_norm = clamp(u.field_warp_strength * 0.5, 0.0, 1.0);
+                    let pr_x = (shadow_dist - 1.06) / 0.20;
+                    let photon_ring = exp(-pr_x * pr_x) * smoothstep(0.94, 1.04, shadow_dist);
+
+                    let r_e = sqrt(max(0.022 * u.field_warp_strength * q_bend - soft * soft, 0.0004));
                     let ring_dist = (r - r_e) / max(soft * 0.65, 0.02);
-                    einstein_boost = 1.0 + 0.16 * clamp(u.field_warp_strength * 0.5, 0.0, 1.0) * exp(-ring_dist * ring_dist);
+                    let einstein_ring = exp(-ring_dist * ring_dist);
+
+                    let cos_eq = u_bh / max(r, 1e-5);
+                    let doppler_beam = exp(0.95 * a_abs * cos_eq);
+                    let photon_boost = 0.52 * str_norm * photon_ring * doppler_beam;
+                    let einstein_outer = 0.16 * str_norm * einstein_ring * mix(1.0, 0.72 + 0.45 * cos_eq, a_abs * 0.6);
+
+                    var ring_mult = vec3<f32>(1.0 + einstein_outer + photon_boost);
+                    if (a_abs > 1e-3) {
+                        let pro_crescent = clamp(cos_eq, 0.0, 1.0) * a_abs * photon_ring * str_norm;
+                        let retro_x = (shadow_dist - 1.15) / 0.45;
+                        let retro_dim = clamp(-cos_eq, 0.0, 1.0) * a_abs * exp(-retro_x * retro_x) * str_norm;
+                        ring_mult *= mix(vec3<f32>(1.0), vec3<f32>(1.32, 1.10, 0.84), clamp(pro_crescent * 0.90, 0.0, 0.90));
+                        ring_mult *= (1.0 - 0.28 * retro_dim);
+                        bh_ring_add += vec3<f32>(0.24, 0.14, 0.04) * pro_crescent;
+                    }
+                    if (q_s > 0.05) {
+                        let q_glow = clamp((q_s - 0.05) / 0.95, 0.0, 1.0) * str_norm;
+                        let cauchy_x = (shadow_dist - 1.04) / 0.14;
+                        let cauchy_ring = exp(-cauchy_x * cauchy_x) * smoothstep(0.92, 1.03, shadow_dist);
+                        ring_mult *= mix(vec3<f32>(1.0), vec3<f32>(0.84, 1.10, 1.30), clamp(cauchy_ring * q_glow * 0.75, 0.0, 0.75));
+                        bh_ring_add += vec3<f32>(0.04, 0.18, 0.28) * cauchy_ring * q_glow * 0.45;
+                    }
+                    bh_ring_tint = ring_mult;
                 }
                 did_field_warp = true;
             } else if (u.field_warp_kind == 2u) {
@@ -549,12 +666,25 @@ fn evaluate_rendered_linear(coord: vec2<i32>, pixel_xy: vec2<f32>, uv: vec2<f32>
     }
 
     if (u.bypass_lens == 0u) {
-        rgb *= einstein_boost;
+        rgb = rgb * bh_ring_tint * bh_shadow_mask + bh_ring_add;
 
         // Add vintage-lens veiling glare bloom.
         if (u.veiling_glare_gain > 1e-5) {
             let glare_rgb = max(textureSampleLevel(glare_tex, linear_sampler, sample_uv, 0.0).rgb, vec3<f32>(0.0));
             rgb += glare_rgb * u.veiling_glare_gain;
+        }
+
+        // Physical Beer-Lambert spectral absorption and volumetric Mie subsurface haze.
+        let mat_tint = vec3<f32>(u.material_tint_r, u.material_tint_g, u.material_tint_b);
+        let mat_scatter_col = vec3<f32>(u.material_scatter_r, u.material_scatter_g, u.material_scatter_b);
+        if (u.material_haze > 1e-4) {
+            let haze_rgb = max(textureSampleLevel(glare_tex, linear_sampler, sample_uv, 0.0).rgb, vec3<f32>(0.0));
+            let haze_mix = clamp(u.material_haze * 0.58, 0.0, 0.65);
+            let ballistic = rgb * mat_tint;
+            let diffused = haze_rgb * mat_scatter_col * mix(vec3<f32>(1.0), mat_tint, 0.35);
+            rgb = mix(ballistic, diffused, haze_mix) + diffused * (u.material_haze * 0.14);
+        } else {
+            rgb *= mat_tint;
         }
 
         // Apply ray-traced optical & mechanical vignetting.

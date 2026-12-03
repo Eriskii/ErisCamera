@@ -130,7 +130,7 @@ fn draw_optical_cross_section(
         .surfaces
         .iter()
         .filter_map(|s| match s.kind {
-            SurfaceKind::Field(f) if f.kind == FieldKind::GravitationalWell => Some(f.offset_y_mm.abs()),
+            SurfaceKind::Field(f) if f.kind.is_black_hole() => Some(f.offset_y_mm.abs()),
             _ => None,
         })
         .fold(0.0_f64, f64::max);
@@ -267,6 +267,7 @@ fn draw_optical_cross_section(
     // 2b. Open-air optical force-field slabs drawn behind rays so curved ray trajectories read cleanly.
     // Co-located field groups (consecutive zero-thickness fields followed by a thick field) share one
     // slab backdrop and center every member's marker inside the group's axial span `[z0, z1]`.
+    let mut field_groups_2d: Vec<(f64, f64, f64, Vec<OpticalField>)> = Vec::new();
     let mut fi_idx = 0usize;
     while fi_idx < lens.surfaces.len() {
         if let SurfaceKind::Field(_) = lens.surfaces[fi_idx].kind {
@@ -288,11 +289,27 @@ fn draw_optical_cross_section(
                     _ => None,
                 })
                 .collect();
-            draw_optical_field_slab_group(pixmap, &group_fields, z0, z1, group_semi, y_max, detailed, &to_px, scale);
+            field_groups_2d.push((z0, z1, group_semi, group_fields));
             fi_idx = j + 1;
         } else {
             fi_idx += 1;
         }
+    }
+
+    let bh_layout = compute_bh_layout_2d(&field_groups_2d);
+    for (z0, z1, group_semi, group_fields) in &field_groups_2d {
+        draw_optical_field_slab_group(
+            pixmap,
+            group_fields,
+            *z0,
+            *z1,
+            *group_semi,
+            y_max,
+            detailed,
+            bh_layout,
+            &to_px,
+            scale,
+        );
     }
 
     // 3. Real collimated 3-field ray fans at Fraunhofer d-line.
@@ -500,6 +517,752 @@ fn draw_optical_cross_section(
     }
 }
 
+#[derive(Clone, Copy)]
+struct BhLayout2d {
+    total_bh_count: usize,
+    min_group_dz_mm: f64,
+    max_bh_strength: f64,
+}
+
+fn compute_bh_layout_2d(groups: &[(f64, f64, f64, Vec<OpticalField>)]) -> BhLayout2d {
+    let mut total_bh_count = 0usize;
+    let mut max_bh_strength = 0.0_f64;
+    let mut bh_group_zs: Vec<f64> = Vec::new();
+
+    for (z0, z1, _, fields) in groups {
+        let mut group_has_bh = false;
+        for f in fields {
+            if f.kind.is_black_hole() {
+                total_bh_count += 1;
+                max_bh_strength = max_bh_strength.max(f.strength.abs());
+                group_has_bh = true;
+            }
+        }
+        if group_has_bh {
+            bh_group_zs.push(0.5 * (z0 + z1));
+        }
+    }
+
+    let mut min_group_dz_mm = f64::INFINITY;
+    for i in 0..bh_group_zs.len() {
+        for j in (i + 1)..bh_group_zs.len() {
+            let dz = (bh_group_zs[i] - bh_group_zs[j]).abs();
+            if dz > 1e-3 {
+                min_group_dz_mm = min_group_dz_mm.min(dz);
+            }
+        }
+    }
+
+    BhLayout2d { total_bh_count, min_group_dz_mm, max_bh_strength }
+}
+
+/// Exact Reissner-Nordström critical shadow radius ratio `b_RN(q) / b_Schw` in `[0.72, 1.0]`.
+#[inline]
+fn rn_shadow_scale(q: f64) -> f64 {
+    let q_clamped = q.abs().clamp(0.0, 1.0);
+    let q2 = q_clamped * q_clamped;
+    let x_ph = 0.5 * (3.0 + (9.0 - 8.0 * q2).max(0.0).sqrt());
+    let denom = (x_ph * x_ph - 2.0 * x_ph + q2).max(1e-9).sqrt();
+    let b_rn = (x_ph * x_ph) / denom;
+    let b_schw = 3.0 * 3.0_f64.sqrt();
+    (b_rn / b_schw).clamp(0.72, 1.0)
+}
+
+fn build_rotated_ellipse_path(
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    eq_v: (f32, f32),
+    ax_v: (f32, f32),
+    segs: usize,
+) -> Option<tiny_skia::Path> {
+    if !rx.is_finite() || !ry.is_finite() || rx <= 0.25 || ry <= 0.25 {
+        return None;
+    }
+    let steps = segs.max(12);
+    let mut pb = PathBuilder::new();
+    for k in 0..=steps {
+        let a = std::f32::consts::TAU * (k as f32 / steps as f32);
+        let (sa, ca) = a.sin_cos();
+        let px = cx + rx * ca * eq_v.0 + ry * sa * ax_v.0;
+        let py = cy + rx * ca * eq_v.1 + ry * sa * ax_v.1;
+        if k == 0 {
+            pb.move_to(px, py);
+        } else {
+            pb.line_to(px, py);
+        }
+    }
+    pb.close();
+    pb.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rotated_arc_path(
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    eq_v: (f32, f32),
+    ax_v: (f32, f32),
+    a0: f32,
+    a1: f32,
+    segs: usize,
+) -> Option<tiny_skia::Path> {
+    if !rx.is_finite() || !ry.is_finite() || rx <= 0.25 || ry <= 0.25 {
+        return None;
+    }
+    let steps = segs.max(6);
+    let mut pb = PathBuilder::new();
+    for k in 0..=steps {
+        let t = k as f32 / steps as f32;
+        let a = a0 + (a1 - a0) * t;
+        let (sa, ca) = a.sin_cos();
+        let px = cx + rx * ca * eq_v.0 + ry * sa * ax_v.0;
+        let py = cy + rx * ca * eq_v.1 + ry * sa * ax_v.1;
+        if k == 0 {
+            pb.move_to(px, py);
+        } else {
+            pb.line_to(px, py);
+        }
+    }
+    pb.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_spin_axis_arrow_2d(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    r_hor: f32,
+    ax_v: (f32, f32),
+    eq_v: (f32, f32),
+    spin_mag: f32,
+    detailed: bool,
+    rgba: [u8; 4],
+) {
+    let tail_len = r_hor * (1.42 + 0.35 * spin_mag);
+    let tip_len = r_hor * (2.28 + 0.62 * spin_mag);
+    let pole_gap = r_hor * 1.02;
+    let head_len = (r_hor * 0.62).clamp(if detailed { 3.6 } else { 2.2 }, 8.0);
+    let head_half_w = head_len * 0.56;
+
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+    paint.anti_alias = true;
+
+    let shaft_stroke =
+        Stroke { width: if detailed { 1.65 } else { 1.1 }, line_cap: LineCap::Round, ..Stroke::default() };
+
+    // Lower polar tail emerging from the south pole.
+    let mut tail_pb = PathBuilder::new();
+    tail_pb.move_to(cx - tail_len * ax_v.0, cy - tail_len * ax_v.1);
+    tail_pb.line_to(cx - pole_gap * ax_v.0, cy - pole_gap * ax_v.1);
+    if let Some(path) = tail_pb.finish() {
+        pixmap.stroke_path(&path, &paint, &shaft_stroke, Transform::identity(), None);
+    }
+
+    // Upper polar shaft from north pole to arrowhead base.
+    let shaft_end = (tip_len - head_len * 0.65).max(pole_gap + 0.5);
+    let mut shaft_pb = PathBuilder::new();
+    shaft_pb.move_to(cx + pole_gap * ax_v.0, cy + pole_gap * ax_v.1);
+    shaft_pb.line_to(cx + shaft_end * ax_v.0, cy + shaft_end * ax_v.1);
+    if let Some(path) = shaft_pb.finish() {
+        pixmap.stroke_path(&path, &paint, &shaft_stroke, Transform::identity(), None);
+    }
+
+    // Crisp filled arrowhead triangle at the +spin_dir tip.
+    let tip_x = cx + tip_len * ax_v.0;
+    let tip_y = cy + tip_len * ax_v.1;
+    let base_x = tip_x - head_len * ax_v.0;
+    let base_y = tip_y - head_len * ax_v.1;
+    let mut head_pb = PathBuilder::new();
+    head_pb.move_to(tip_x, tip_y);
+    head_pb.line_to(base_x + head_half_w * eq_v.0, base_y + head_half_w * eq_v.1);
+    head_pb.line_to(base_x - head_half_w * eq_v.0, base_y - head_half_w * eq_v.1);
+    head_pb.close();
+    if let Some(path) = head_pb.finish() {
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_black_hole_2d(
+    pixmap: &mut Pixmap,
+    field: OpticalField,
+    cx: f32,
+    cy: f32,
+    semi: f64,
+    y_max: f64,
+    detailed: bool,
+    layout: BhLayout2d,
+    scale: f64,
+    is_out_of_plane: bool,
+    has_paired_x: bool,
+) {
+    let (a_sub, q_sub) = field.subextremal_spin_charge();
+    let raw_spin = field.effective_spin();
+    let raw_charge = field.effective_charge();
+    let has_spin = field.kind.supports_spin() || raw_spin.abs() > 1e-3;
+    let has_charge = field.kind.supports_charge() || raw_charge > 1e-3;
+    let attractive = field.strength >= 0.0;
+    let dense_bh = layout.total_bh_count >= 12;
+
+    if is_out_of_plane {
+        let dz_px = (layout.min_group_dz_mm * scale) as f32;
+        let outer_r = if dense_bh {
+            if detailed { (dz_px * 0.42).clamp(2.6, 4.8) } else { (dz_px * 0.36).clamp(1.4, 2.3) }
+        } else if detailed {
+            9.5_f32
+        } else {
+            5.2_f32
+        };
+        let inner_r = outer_r * 0.52;
+        let alpha = if dense_bh { if detailed { 138 } else { 112 } } else { 195 };
+        let ring_rgb = if has_spin && has_charge {
+            [236, 154, 255]
+        } else if has_spin {
+            [255, 192, 96]
+        } else if has_charge {
+            [102, 236, 255]
+        } else if attractive {
+            [186, 132, 255]
+        } else {
+            [112, 224, 255]
+        };
+        let dashed_stroke = Stroke {
+            width: if dense_bh {
+                if detailed { 1.0 } else { 0.75 }
+            } else if detailed {
+                1.35
+            } else {
+                0.95
+            },
+            line_cap: LineCap::Round,
+            dash: StrokeDash::new(if dense_bh { vec![2.2, 1.8] } else { vec![3.5, 2.5] }, 0.0),
+            ..Stroke::default()
+        };
+        let solid_stroke = Stroke {
+            width: if dense_bh {
+                if detailed { 0.9 } else { 0.7 }
+            } else if detailed {
+                1.15
+            } else {
+                0.85
+            },
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        let mut ring_paint = Paint::default();
+        ring_paint.set_color_rgba8(ring_rgb[0], ring_rgb[1], ring_rgb[2], alpha);
+        ring_paint.anti_alias = true;
+
+        if let Some(outer) = PathBuilder::from_circle(cx, cy, outer_r) {
+            pixmap.stroke_path(&outer, &ring_paint, &dashed_stroke, Transform::identity(), None);
+        }
+        if let Some(inner) = PathBuilder::from_circle(cx, cy, inner_r) {
+            pixmap.stroke_path(&inner, &ring_paint, &solid_stroke, Transform::identity(), None);
+        }
+        if has_paired_x {
+            // Paired ±X out-of-plane quadrupole wells: clean center dot + fine inner cross.
+            let arm = inner_r * 0.55;
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - arm, cy - arm);
+            pb.line_to(cx + arm, cy + arm);
+            pb.move_to(cx - arm, cy + arm);
+            pb.line_to(cx + arm, cy - arm);
+            if let Some(cross) = pb.finish() {
+                pixmap.stroke_path(&cross, &ring_paint, &solid_stroke, Transform::identity(), None);
+            }
+        } else if field.offset_x_mm > 0.0 {
+            // +x (out of page): centered ⊙ dot.
+            if let Some(dot) = PathBuilder::from_circle(cx, cy, (inner_r * 0.36).max(1.0)) {
+                pixmap.fill_path(&dot, &ring_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        } else {
+            // -x (into page): diagonal ⊗ cross inside inner ring.
+            let arm = inner_r * 0.65;
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - arm, cy - arm);
+            pb.line_to(cx + arm, cy + arm);
+            pb.move_to(cx - arm, cy + arm);
+            pb.line_to(cx + arm, cy - arm);
+            if let Some(cross) = pb.finish() {
+                pixmap.stroke_path(&cross, &ring_paint, &solid_stroke, Transform::identity(), None);
+            }
+        }
+        return;
+    }
+
+    let charge_scale = if has_charge { rn_shadow_scale(q_sub) as f32 } else { 1.0_f32 };
+    let spin_mag = if has_spin { (0.25 + 0.75 * a_sub.abs()) as f32 } else { 0.0_f32 };
+    let q_vis = if has_charge { q_sub.max(0.25) as f32 } else { 0.0_f32 };
+
+    // Spin axis (+Y rotated CCW by `field.param`, flipped downward when `spin < 0`)
+    // and orthogonal equatorial prograde vector in 2D screen coordinates (+X right, -Y up).
+    let ang = if field.param.is_finite() { (field.param as f32).to_radians() } else { 0.0_f32 };
+    let (sn, cs) = ang.sin_cos();
+    let spin_sign = if raw_spin >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+    let ax_v = (-sn * spin_sign, -cs * spin_sign);
+    let eq_v = (cs * spin_sign, -sn * spin_sign);
+
+    if dense_bh {
+        // Dense multi-BH array (e.g., 40-BH Singulux): scale each obsidian horizon cleanly
+        // to the inter-ring spacing so individual wells stay crisp and never muddy the rays.
+        let dz_px = (layout.min_group_dz_mm * scale) as f32;
+        let mass_rel = if layout.max_bh_strength > 1e-6 {
+            (field.strength.abs() / layout.max_bh_strength).clamp(0.15, 1.0).powf(0.18) as f32
+        } else {
+            1.0_f32
+        };
+        let r_hor = if detailed {
+            (dz_px * 0.30 * mass_rel * charge_scale).clamp(1.9, 3.8)
+        } else {
+            (dz_px * 0.30 * mass_rel * charge_scale).clamp(1.15, 2.0)
+        };
+        let (ring_rgb, rim_rgb) = if has_spin && has_charge {
+            ([240, 152, 232], [140, 244, 255])
+        } else if has_spin {
+            ([255, 188, 86], [255, 224, 148])
+        } else if has_charge {
+            ([96, 232, 255], [168, 248, 255])
+        } else if attractive {
+            ([188, 128, 255], [234, 202, 255])
+        } else {
+            ([112, 224, 255], [188, 244, 255])
+        };
+
+        let outer_stroke =
+            Stroke { width: if detailed { 0.95 } else { 0.7 }, line_cap: LineCap::Round, ..Stroke::default() };
+        if let Some(halo) = PathBuilder::from_circle(cx, cy, r_hor * 1.72) {
+            let mut hp = Paint::default();
+            hp.set_color_rgba8(ring_rgb[0], ring_rgb[1], ring_rgb[2], if detailed { 118 } else { 88 });
+            hp.anti_alias = true;
+            pixmap.stroke_path(&halo, &hp, &outer_stroke, Transform::identity(), None);
+        }
+        if has_paired_x && detailed {
+            // Subtle dashed twin-orbit cue when a ±X pair (e.g. diagonal octupole) shares this Y projection.
+            let twin_stroke = Stroke {
+                width: 0.85,
+                line_cap: LineCap::Round,
+                dash: StrokeDash::new(vec![2.0, 2.0], 0.0),
+                ..Stroke::default()
+            };
+            if let Some(twin) = PathBuilder::from_circle(cx, cy, r_hor * 2.25) {
+                let mut tp = Paint::default();
+                tp.set_color_rgba8(ring_rgb[0], ring_rgb[1], ring_rgb[2], 84);
+                tp.anti_alias = true;
+                pixmap.stroke_path(&twin, &tp, &twin_stroke, Transform::identity(), None);
+            }
+        }
+        if let Some(disc) = PathBuilder::from_circle(cx, cy, r_hor) {
+            let mut dp = Paint::default();
+            dp.set_color_rgba8(8, 6, 16, 255);
+            dp.anti_alias = true;
+            pixmap.fill_path(&disc, &dp, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(rim) = PathBuilder::from_circle(cx, cy, r_hor * 1.05) {
+            let mut rp = Paint::default();
+            rp.set_color_rgba8(rim_rgb[0], rim_rgb[1], rim_rgb[2], 235);
+            rp.anti_alias = true;
+            let rim_stroke = Stroke { width: if detailed { 1.05 } else { 0.75 }, ..Stroke::default() };
+            pixmap.stroke_path(&rim, &rp, &rim_stroke, Transform::identity(), None);
+        }
+        if has_spin {
+            draw_spin_axis_arrow_2d(pixmap, cx, cy, r_hor, ax_v, eq_v, spin_mag, detailed, [255, 226, 148, 225]);
+        }
+        return;
+    }
+
+    // Single or sparse multi-BH assembly: full-fidelity metric-specific visual signature.
+    let base_r_mm = field.softening_mm.abs().max(1.5);
+    let max_ring_mm = if field.offset_y_mm.abs() > semi { y_max * 0.22 } else { semi * 0.96 };
+    let max_ring_px = (max_ring_mm * scale) as f32;
+    let multi_damp = if layout.total_bh_count > 1 { 0.78_f32 } else { 1.0_f32 };
+    let nom_hor = if detailed { (base_r_mm * 0.46 * scale) as f32 } else { (base_r_mm * 0.42 * scale) as f32 };
+    let r_hor_base = if detailed { nom_hor.clamp(5.2, 11.5) } else { nom_hor.clamp(2.8, 5.4) } * multi_damp;
+    let r_hor = (r_hor_base * charge_scale).max(if detailed { 3.2 } else { 1.9 });
+
+    if has_spin && has_charge {
+        // Kerr-Newman: oblate magenta-gold ergosphere + Doppler accretion + cyan Cauchy inner ring + spin arrow.
+        let r_ergo_eq = (r_hor * (1.58 + 0.80 * spin_mag)).min(max_ring_px.max(r_hor * 1.5));
+        let r_ergo_pol = (r_hor * (1.14 + 0.14 * (1.0 - spin_mag))).min(max_ring_px.max(r_hor * 1.15));
+
+        // 1. Soft outer glow ellipse.
+        if let Some(glow) = build_rotated_ellipse_path(cx, cy, r_ergo_eq * 1.24, r_ergo_pol * 1.24, eq_v, ax_v, 36) {
+            let mut gp = Paint::default();
+            gp.set_color_rgba8(192, 98, 232, 28);
+            gp.anti_alias = true;
+            pixmap.fill_path(&glow, &gp, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // 2. Subtle cyan radial electric-field ticks.
+        let n_ticks = if detailed { 8usize } else { 6usize };
+        let tick_r0 = (r_ergo_eq * 1.08).max(r_hor * 1.85);
+        let tick_r1 = (tick_r0 + r_hor * (0.45 + 0.25 * q_vis)).min(max_ring_px.max(tick_r0 + 2.0));
+        let tick_stroke =
+            Stroke { width: if detailed { 1.0 } else { 0.75 }, line_cap: LineCap::Round, ..Stroke::default() };
+        let mut tick_paint = Paint::default();
+        tick_paint.set_color_rgba8(94, 234, 255, 148);
+        tick_paint.anti_alias = true;
+        for k in 0..n_ticks {
+            let a = std::f32::consts::TAU * ((k as f32 + 0.5) / n_ticks as f32);
+            let (sa, ca) = a.sin_cos();
+            let dir_x = ca * eq_v.0 + sa * ax_v.0;
+            let dir_y = ca * eq_v.1 + sa * ax_v.1;
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx + tick_r0 * dir_x, cy + tick_r0 * dir_y);
+            pb.line_to(cx + tick_r1 * dir_x, cy + tick_r1 * dir_y);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &tick_paint, &tick_stroke, Transform::identity(), None);
+            }
+        }
+
+        // 3. Oblate magenta-gold ergosphere ellipse (fill + crisp stroke).
+        if let Some(ergo) = build_rotated_ellipse_path(cx, cy, r_ergo_eq, r_ergo_pol, eq_v, ax_v, 40) {
+            let mut ef = Paint::default();
+            ef.set_color_rgba8(220, 110, 212, 38);
+            ef.anti_alias = true;
+            pixmap.fill_path(&ergo, &ef, FillRule::Winding, Transform::identity(), None);
+
+            let mut es = Paint::default();
+            es.set_color_rgba8(252, 174, 134, 215);
+            es.anti_alias = true;
+            let estroke = Stroke { width: if detailed { 1.4 } else { 0.95 }, ..Stroke::default() };
+            pixmap.stroke_path(&ergo, &es, &estroke, Transform::identity(), None);
+        }
+
+        // 4. Doppler-brightened equatorial accretion arcs (prograde bright gold vs retrograde dimmer magenta).
+        let acc_rx = (r_ergo_eq * 1.14).min(max_ring_px.max(r_hor * 1.7));
+        let acc_ry = r_hor * 0.52;
+        if let Some(retro) = build_rotated_arc_path(
+            cx,
+            cy,
+            acc_rx,
+            acc_ry,
+            eq_v,
+            ax_v,
+            std::f32::consts::PI - 0.95,
+            std::f32::consts::PI + 0.95,
+            16,
+        ) {
+            let mut rp = Paint::default();
+            rp.set_color_rgba8(176, 98, 210, 118);
+            rp.anti_alias = true;
+            let rstroke =
+                Stroke { width: if detailed { 1.0 } else { 0.7 }, line_cap: LineCap::Round, ..Stroke::default() };
+            pixmap.stroke_path(&retro, &rp, &rstroke, Transform::identity(), None);
+        }
+        if let Some(pro) = build_rotated_arc_path(cx, cy, acc_rx, acc_ry, eq_v, ax_v, -1.05, 1.05, 18) {
+            let mut glow_p = Paint::default();
+            glow_p.set_color_rgba8(255, 186, 108, 165);
+            glow_p.anti_alias = true;
+            let gstroke =
+                Stroke { width: if detailed { 2.5 } else { 1.5 }, line_cap: LineCap::Round, ..Stroke::default() };
+            pixmap.stroke_path(&pro, &glow_p, &gstroke, Transform::identity(), None);
+
+            let mut core_p = Paint::default();
+            core_p.set_color_rgba8(255, 236, 174, 245);
+            core_p.anti_alias = true;
+            let cstroke =
+                Stroke { width: if detailed { 1.35 } else { 0.9 }, line_cap: LineCap::Round, ..Stroke::default() };
+            pixmap.stroke_path(&pro, &core_p, &cstroke, Transform::identity(), None);
+        }
+
+        // 5. Electric-cyan Cauchy / charge inner ring tightly ringing the horizon.
+        if let Some(cauchy) = PathBuilder::from_circle(cx, cy, r_hor * 1.28) {
+            let mut cp = Paint::default();
+            cp.set_color_rgba8(102, 242, 255, 245);
+            cp.anti_alias = true;
+            let cstroke = Stroke { width: if detailed { 1.45 } else { 1.0 }, ..Stroke::default() };
+            pixmap.stroke_path(&cauchy, &cp, &cstroke, Transform::identity(), None);
+        }
+
+        // 6. Obsidian event horizon + electric-cyan rim.
+        if let Some(disc) = PathBuilder::from_circle(cx, cy, r_hor) {
+            let mut dp = Paint::default();
+            dp.set_color_rgba8(7, 8, 18, 255);
+            dp.anti_alias = true;
+            pixmap.fill_path(&disc, &dp, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(rim) = PathBuilder::from_circle(cx, cy, r_hor * 1.03) {
+            let mut rp = Paint::default();
+            rp.set_color_rgba8(150, 246, 255, 248);
+            rp.anti_alias = true;
+            let rstroke = Stroke { width: if detailed { 1.2 } else { 0.85 }, ..Stroke::default() };
+            pixmap.stroke_path(&rim, &rp, &rstroke, Transform::identity(), None);
+        }
+
+        // 7. Crisp tilted spin-axis vector arrow.
+        draw_spin_axis_arrow_2d(pixmap, cx, cy, r_hor, ax_v, eq_v, spin_mag, detailed, [255, 220, 168, 248]);
+    } else if has_spin {
+        // Kerr (Spinning): obsidian horizon + warm gold/amber oblate ergosphere ellipse +
+        // asymmetric Doppler-brightened equatorial accretion/frame-dragging swirl arcs + spin-axis arrow.
+        let r_ergo_eq = (r_hor * (1.62 + 0.86 * spin_mag)).min(max_ring_px.max(r_hor * 1.55));
+        let r_ergo_pol = (r_hor * (1.12 + 0.14 * (1.0 - spin_mag))).min(max_ring_px.max(r_hor * 1.15));
+
+        // 1. Soft outer amber lensing halo.
+        if let Some(glow) = build_rotated_ellipse_path(cx, cy, r_ergo_eq * 1.30, r_ergo_pol * 1.28, eq_v, ax_v, 36) {
+            let mut gp = Paint::default();
+            gp.set_color_rgba8(238, 132, 48, 28);
+            gp.anti_alias = true;
+            pixmap.fill_path(&glow, &gp, FillRule::Winding, Transform::identity(), None);
+
+            let mut gs = Paint::default();
+            gs.set_color_rgba8(236, 146, 62, 108);
+            gs.anti_alias = true;
+            let gstroke = Stroke { width: if detailed { 1.0 } else { 0.7 }, ..Stroke::default() };
+            pixmap.stroke_path(&glow, &gs, &gstroke, Transform::identity(), None);
+        }
+
+        // 2. Warm gold/amber oblate ergosphere ellipse.
+        if let Some(ergo) = build_rotated_ellipse_path(cx, cy, r_ergo_eq, r_ergo_pol, eq_v, ax_v, 40) {
+            let mut ef = Paint::default();
+            ef.set_color_rgba8(248, 162, 58, 44);
+            ef.anti_alias = true;
+            pixmap.fill_path(&ergo, &ef, FillRule::Winding, Transform::identity(), None);
+
+            let mut es = Paint::default();
+            es.set_color_rgba8(255, 198, 92, 224);
+            es.anti_alias = true;
+            let estroke = Stroke { width: if detailed { 1.5 } else { 1.0 }, ..Stroke::default() };
+            pixmap.stroke_path(&ergo, &es, &estroke, Transform::identity(), None);
+        }
+
+        // 3. Asymmetric Doppler-brightened equatorial accretion & frame-dragging swirl arcs.
+        let acc_rx = (r_ergo_eq * 1.16).min(max_ring_px.max(r_hor * 1.75));
+        let acc_ry = r_hor * 0.54;
+
+        // Dimmer retrograde side (-eq_v).
+        if let Some(retro) = build_rotated_arc_path(
+            cx,
+            cy,
+            acc_rx,
+            acc_ry,
+            eq_v,
+            ax_v,
+            std::f32::consts::PI - 0.98,
+            std::f32::consts::PI + 0.98,
+            16,
+        ) {
+            let mut rp = Paint::default();
+            rp.set_color_rgba8(176, 102, 152, 122);
+            rp.anti_alias = true;
+            let rstroke =
+                Stroke { width: if detailed { 1.05 } else { 0.7 }, line_cap: LineCap::Round, ..Stroke::default() };
+            pixmap.stroke_path(&retro, &rp, &rstroke, Transform::identity(), None);
+        }
+        // Brighter Doppler-beamed prograde side (+eq_v).
+        if let Some(pro) = build_rotated_arc_path(cx, cy, acc_rx, acc_ry, eq_v, ax_v, -1.08, 1.08, 18) {
+            let mut glow_p = Paint::default();
+            glow_p.set_color_rgba8(255, 182, 68, 180);
+            glow_p.anti_alias = true;
+            let gstroke =
+                Stroke { width: if detailed { 2.9 } else { 1.7 }, line_cap: LineCap::Round, ..Stroke::default() };
+            pixmap.stroke_path(&pro, &glow_p, &gstroke, Transform::identity(), None);
+
+            let mut core_p = Paint::default();
+            core_p.set_color_rgba8(255, 240, 174, 250);
+            core_p.anti_alias = true;
+            let cstroke =
+                Stroke { width: if detailed { 1.55 } else { 0.95 }, line_cap: LineCap::Round, ..Stroke::default() };
+            pixmap.stroke_path(&pro, &core_p, &cstroke, Transform::identity(), None);
+        }
+        // Subtle frame-dragging swirl arcs peeling off the prograde & retrograde equatorial shoulders.
+        if detailed {
+            let sw_rx = (acc_rx * 1.12).min(max_ring_px.max(acc_rx + 1.0));
+            let sw_ry = r_hor * 0.92;
+            if let Some(sw_pro) = build_rotated_arc_path(cx, cy, sw_rx, sw_ry, eq_v, ax_v, -0.58, 0.78, 12) {
+                let mut sp = Paint::default();
+                sp.set_color_rgba8(255, 212, 118, 172);
+                sp.anti_alias = true;
+                let sstroke = Stroke { width: 1.15, line_cap: LineCap::Round, ..Stroke::default() };
+                pixmap.stroke_path(&sw_pro, &sp, &sstroke, Transform::identity(), None);
+            }
+            if let Some(sw_ret) = build_rotated_arc_path(
+                cx,
+                cy,
+                sw_rx,
+                sw_ry,
+                eq_v,
+                ax_v,
+                std::f32::consts::PI - 0.52,
+                std::f32::consts::PI + 0.65,
+                12,
+            ) {
+                let mut sp = Paint::default();
+                sp.set_color_rgba8(186, 114, 138, 102);
+                sp.anti_alias = true;
+                let sstroke = Stroke { width: 0.9, line_cap: LineCap::Round, ..Stroke::default() };
+                pixmap.stroke_path(&sw_ret, &sp, &sstroke, Transform::identity(), None);
+            }
+        }
+
+        // 4. Obsidian black event horizon + golden photon-ring rim (brighter on prograde crescent).
+        if let Some(disc) = PathBuilder::from_circle(cx, cy, r_hor) {
+            let mut dp = Paint::default();
+            dp.set_color_rgba8(7, 5, 12, 255);
+            dp.anti_alias = true;
+            pixmap.fill_path(&disc, &dp, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(rim) = PathBuilder::from_circle(cx, cy, r_hor * 1.03) {
+            let mut rp = Paint::default();
+            rp.set_color_rgba8(248, 198, 108, 220);
+            rp.anti_alias = true;
+            let rstroke = Stroke { width: if detailed { 1.25 } else { 0.85 }, ..Stroke::default() };
+            pixmap.stroke_path(&rim, &rp, &rstroke, Transform::identity(), None);
+        }
+        if let Some(crescent) = build_rotated_arc_path(cx, cy, r_hor * 1.05, r_hor * 1.05, eq_v, ax_v, -1.0, 1.0, 14) {
+            let mut cp = Paint::default();
+            cp.set_color_rgba8(255, 246, 206, 250);
+            cp.anti_alias = true;
+            let cstroke =
+                Stroke { width: if detailed { 1.6 } else { 1.05 }, line_cap: LineCap::Round, ..Stroke::default() };
+            pixmap.stroke_path(&crescent, &cp, &cstroke, Transform::identity(), None);
+        }
+
+        // 5. Crisp vertical/tilted spin-axis vector arrow.
+        draw_spin_axis_arrow_2d(pixmap, cx, cy, r_hor, ax_v, eq_v, spin_mag, detailed, [255, 232, 154, 248]);
+    } else if has_charge {
+        // Reissner-Nordström (Charged): slightly smaller obsidian horizon scaled by b_RN(q)/b_Schw +
+        // luminous electric-cyan double Cauchy/photon rings + crisp subtle radial electric-field ticks.
+        let r_photon = (r_hor * 1.72).min(max_ring_px.max(r_hor * 1.4));
+        let r_outer = (r_hor * 2.28).min(max_ring_px.max(r_photon + 1.5));
+
+        // 1. Soft cyan electrostatic outer halo.
+        if let Some(glow) = PathBuilder::from_circle(cx, cy, r_outer * 1.12) {
+            let mut gp = Paint::default();
+            gp.set_color_rgba8(38, 198, 248, 24);
+            gp.anti_alias = true;
+            pixmap.fill_path(&glow, &gp, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // 2. Crisp subtle radial electric-field ticks around the outer photon sphere.
+        let n_ticks = if detailed { 12usize } else { 8usize };
+        let tick_r0 = r_photon * 1.08;
+        let tick_r1 = (tick_r0 + r_hor * (0.58 + 0.34 * q_vis)).min(max_ring_px.max(tick_r0 + 2.0));
+        let tick_stroke =
+            Stroke { width: if detailed { 1.1 } else { 0.8 }, line_cap: LineCap::Round, ..Stroke::default() };
+        let mut tick_paint = Paint::default();
+        tick_paint.set_color_rgba8(92, 234, 255, 168);
+        tick_paint.anti_alias = true;
+        for k in 0..n_ticks {
+            let a = std::f32::consts::TAU * (k as f32 / n_ticks as f32);
+            let (sa, ca) = a.sin_cos();
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx + tick_r0 * ca, cy + tick_r0 * sa);
+            pb.line_to(cx + tick_r1 * ca, cy + tick_r1 * sa);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &tick_paint, &tick_stroke, Transform::identity(), None);
+            }
+        }
+
+        // 3. Luminous electric-cyan outer halo + double Cauchy/photon rings.
+        if let Some(outer) = PathBuilder::from_circle(cx, cy, r_outer) {
+            let mut op = Paint::default();
+            op.set_color_rgba8(64, 206, 252, 108);
+            op.anti_alias = true;
+            let ostroke = Stroke { width: if detailed { 1.0 } else { 0.7 }, ..Stroke::default() };
+            pixmap.stroke_path(&outer, &op, &ostroke, Transform::identity(), None);
+        }
+        if let Some(photon) = PathBuilder::from_circle(cx, cy, r_photon) {
+            let mut pp = Paint::default();
+            pp.set_color_rgba8(102, 236, 255, 228);
+            pp.anti_alias = true;
+            let pstroke = Stroke { width: if detailed { 1.5 } else { 1.0 }, ..Stroke::default() };
+            pixmap.stroke_path(&photon, &pp, &pstroke, Transform::identity(), None);
+        }
+        if let Some(cauchy) = PathBuilder::from_circle(cx, cy, r_hor * 1.26) {
+            let mut cp = Paint::default();
+            cp.set_color_rgba8(178, 250, 255, 248);
+            cp.anti_alias = true;
+            let cstroke = Stroke { width: if detailed { 1.4 } else { 0.95 }, ..Stroke::default() };
+            pixmap.stroke_path(&cauchy, &cp, &cstroke, Transform::identity(), None);
+        }
+
+        // 4. Tighter obsidian black event horizon + luminous cyan rim + inner Cauchy horizon accent.
+        if let Some(disc) = PathBuilder::from_circle(cx, cy, r_hor) {
+            let mut dp = Paint::default();
+            dp.set_color_rgba8(5, 11, 20, 255);
+            dp.anti_alias = true;
+            pixmap.fill_path(&disc, &dp, FillRule::Winding, Transform::identity(), None);
+        }
+        if detailed
+            && r_hor >= 4.5
+            && let Some(inner_c) = PathBuilder::from_circle(cx, cy, r_hor * 0.64)
+        {
+            let mut ip = Paint::default();
+            ip.set_color_rgba8(82, 228, 255, 148);
+            ip.anti_alias = true;
+            let istroke = Stroke { width: 0.9, dash: StrokeDash::new(vec![2.2, 2.0], 0.0), ..Stroke::default() };
+            pixmap.stroke_path(&inner_c, &ip, &istroke, Transform::identity(), None);
+        }
+        if let Some(rim) = PathBuilder::from_circle(cx, cy, r_hor * 1.03) {
+            let mut rp = Paint::default();
+            rp.set_color_rgba8(152, 248, 255, 250);
+            rp.anti_alias = true;
+            let rstroke = Stroke { width: if detailed { 1.3 } else { 0.9 }, ..Stroke::default() };
+            pixmap.stroke_path(&rim, &rp, &rstroke, Transform::identity(), None);
+        }
+    } else {
+        // Schwarzschild: obsidian black event horizon + violet/lavender photon rings (or cyan for repulsive mass).
+        let ring_mults = [1.36_f32, 1.88, 2.50, 3.20];
+        let ring_stroke =
+            Stroke { width: if detailed { 1.3 } else { 0.9 }, line_cap: LineCap::Round, ..Stroke::default() };
+
+        if let Some(glow) = PathBuilder::from_circle(cx, cy, (r_hor * 1.58).min(max_ring_px.max(r_hor * 1.3))) {
+            let mut gp = Paint::default();
+            if attractive {
+                gp.set_color_rgba8(168, 108, 255, 58);
+            } else {
+                gp.set_color_rgba8(82, 212, 255, 58);
+            }
+            gp.anti_alias = true;
+            pixmap.fill_path(&glow, &gp, FillRule::Winding, Transform::identity(), None);
+        }
+
+        for (idx, &mult) in ring_mults.iter().enumerate() {
+            let r_px = (r_hor * mult).min(max_ring_px.max(r_hor * 1.25));
+            if r_px >= 1.5
+                && let Some(circle) = PathBuilder::from_circle(cx, cy, r_px)
+            {
+                let alpha = (182u16.saturating_sub(idx as u16 * 36)) as u8;
+                let mut p = Paint::default();
+                if attractive {
+                    p.set_color_rgba8(192, 132, 255, alpha);
+                } else {
+                    p.set_color_rgba8(112, 224, 255, alpha);
+                }
+                p.anti_alias = true;
+                pixmap.stroke_path(&circle, &p, &ring_stroke, Transform::identity(), None);
+            }
+        }
+
+        // Obsidian black event horizon + luminous lavender (or ice-cyan) photon-ring rim.
+        if let Some(disc) = PathBuilder::from_circle(cx, cy, r_hor) {
+            let mut dp = Paint::default();
+            if attractive {
+                dp.set_color_rgba8(8, 6, 16, 255);
+            } else {
+                dp.set_color_rgba8(8, 18, 30, 255);
+            }
+            dp.anti_alias = true;
+            pixmap.fill_path(&disc, &dp, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(rim) = PathBuilder::from_circle(cx, cy, r_hor * 1.04) {
+            let mut rp = Paint::default();
+            if attractive {
+                rp.set_color_rgba8(236, 204, 255, 248);
+            } else {
+                rp.set_color_rgba8(184, 244, 255, 248);
+            }
+            rp.anti_alias = true;
+            let rim_stroke = Stroke { width: if detailed { 1.45 } else { 0.95 }, ..Stroke::default() };
+            pixmap.stroke_path(&rim, &rp, &rim_stroke, Transform::identity(), None);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_optical_field_slab_group<F>(
     pixmap: &mut Pixmap,
@@ -509,6 +1272,7 @@ fn draw_optical_field_slab_group<F>(
     semi_d: f64,
     y_max: f64,
     detailed: bool,
+    bh_layout: BhLayout2d,
     to_px: &F,
     scale: f64,
 ) where
@@ -531,14 +1295,24 @@ fn draw_optical_field_slab_group<F>(
     let slab_h = (y_bot - y_top).max(2.0);
 
     let slab_rect = tiny_skia::Rect::from_xywh(x0, y_top, slab_w, slab_h);
+    let dense_bh = bh_layout.total_bh_count >= 12 && primary.kind.is_black_hole();
 
-    let (fill_rgba, border_rgba) = match primary.kind {
+    let (mut fill_rgba, mut border_rgba) = match primary.kind {
+        FieldKind::GravitationalWell if primary.strength < 0.0 => ([48, 194, 242, 34], [112, 224, 255, 138]),
         FieldKind::GravitationalWell => ([142, 78, 248, 38], [182, 130, 255, 140]),
+        FieldKind::KerrBlackHole => ([238, 128, 64, 38], [255, 178, 96, 145]),
+        FieldKind::ChargedBlackHole => ([44, 198, 244, 38], [116, 232, 255, 145]),
+        FieldKind::KerrNewmanBlackHole => ([210, 110, 232, 38], [242, 164, 255, 145]),
         FieldKind::RadialGrin => ([36, 212, 148, 32], [86, 236, 182, 132]),
         FieldKind::VortexTwist => ([232, 98, 178, 32], [252, 168, 112, 136]),
         FieldKind::ChromaticPrism => ([168, 154, 242, 24], [210, 198, 255, 128]),
         FieldKind::AcousticWave => ([46, 202, 244, 30], [102, 228, 255, 136]),
     };
+    if dense_bh {
+        // Keep dense multi-BH vacuum stage bands whisper-light so rays stay razor-sharp.
+        fill_rgba[3] = 12;
+        border_rgba[3] = 46;
+    }
 
     if let Some(rect) = slab_rect {
         let mut fill_paint = Paint::default();
@@ -547,103 +1321,44 @@ fn draw_optical_field_slab_group<F>(
         pixmap.fill_rect(rect, &fill_paint, Transform::identity(), None);
     }
 
-    for &field in fields {
-        match field.kind {
-            FieldKind::GravitationalWell => {
-                let is_out_of_plane = field.offset_x_mm.abs() > 1.0 && field.offset_y_mm.abs() < 1.0;
-                if is_out_of_plane {
-                    // Out-of-plane black hole at (±D, 0): subtle dashed hollow violet ring with ⊙ (+x) or ⊗ (-x)
-                    // cross-ring so in-plane (0, ±D) vs out-of-plane (±D, 0) wells are visually distinct.
-                    let (cx, cy) = to_px(z_mid, field.offset_y_mm.clamp(-y_max * 0.94, y_max * 0.94));
-                    let outer_r = if detailed { 9.5_f32 } else { 5.2_f32 };
-                    let inner_r = if detailed { 5.0_f32 } else { 2.8_f32 };
-                    let dashed_stroke = Stroke {
-                        width: if detailed { 1.35 } else { 0.95 },
-                        line_cap: LineCap::Round,
-                        dash: StrokeDash::new(vec![3.5, 2.5], 0.0),
-                        ..Stroke::default()
-                    };
-                    let solid_stroke = Stroke {
-                        width: if detailed { 1.15 } else { 0.85 },
-                        line_cap: LineCap::Round,
-                        ..Stroke::default()
-                    };
-                    let mut ring_paint = Paint::default();
-                    if field.strength >= 0.0 {
-                        ring_paint.set_color_rgba8(186, 132, 255, 195);
-                    } else {
-                        ring_paint.set_color_rgba8(112, 224, 255, 195);
-                    }
-                    ring_paint.anti_alias = true;
+    // Track projected BH stations already rendered in this slab group to avoid double-stamping
+    // identical ±X pairs (e.g. (±44, 0) or (±16.97, +16.97) in 40-BH Singulux).
+    let mut rendered_bh_y: Vec<(i32, bool)> = Vec::new();
 
-                    if let Some(outer) = PathBuilder::from_circle(cx, cy, outer_r) {
-                        pixmap.stroke_path(&outer, &ring_paint, &dashed_stroke, Transform::identity(), None);
-                    }
-                    if let Some(inner) = PathBuilder::from_circle(cx, cy, inner_r) {
-                        pixmap.stroke_path(&inner, &ring_paint, &solid_stroke, Transform::identity(), None);
-                    }
-                    if field.offset_x_mm > 0.0 {
-                        // +x (out of page): centered ⊙ dot.
-                        if let Some(dot) = PathBuilder::from_circle(cx, cy, if detailed { 1.8 } else { 1.1 }) {
-                            pixmap.fill_path(&dot, &ring_paint, FillRule::Winding, Transform::identity(), None);
-                        }
-                    } else {
-                        // -x (into page): diagonal ⊗ cross inside inner ring.
-                        let arm = inner_r * 0.65;
-                        let mut pb = PathBuilder::new();
-                        pb.move_to(cx - arm, cy - arm);
-                        pb.line_to(cx + arm, cy + arm);
-                        pb.move_to(cx - arm, cy + arm);
-                        pb.line_to(cx + arm, cy - arm);
-                        if let Some(cross) = pb.finish() {
-                            pixmap.stroke_path(&cross, &ring_paint, &solid_stroke, Transform::identity(), None);
-                        }
-                    }
-                } else {
-                    // In-plane (or diagonal) black hole drawn at its actual physical `offset_y_mm`
-                    // (clamped only to the viewport `y_max` so flanking black holes outside the beam are visible!).
-                    let cy_mm = field.offset_y_mm.clamp(-y_max * 0.94, y_max * 0.94);
-                    let (cx, cy) = to_px(z_mid, cy_mm);
-                    let base_r = field.softening_mm.abs().max(1.5);
-                    let max_ring_mm = if field.offset_y_mm.abs() > semi { y_max * 0.22 } else { semi * 0.96 };
-                    let ring_mults = [0.55, 1.15, 1.9, 2.8];
-                    let ring_stroke = Stroke {
-                        width: if detailed { 1.3 } else { 0.9 },
-                        line_cap: LineCap::Round,
-                        ..Stroke::default()
-                    };
-                    for (idx, &mult) in ring_mults.iter().enumerate() {
-                        let r_mm = (base_r * mult).min(max_ring_mm);
-                        let r_px = (r_mm * scale) as f32;
-                        if r_px >= 1.5
-                            && let Some(circle) = PathBuilder::from_circle(cx, cy, r_px)
-                        {
-                            let alpha = (165u16.saturating_sub(idx as u16 * 32)) as u8;
-                            let mut p = Paint::default();
-                            if field.strength >= 0.0 {
-                                p.set_color_rgba8(186, 122, 255, alpha);
-                            } else {
-                                p.set_color_rgba8(112, 224, 255, alpha);
-                            }
-                            p.anti_alias = true;
-                            pixmap.stroke_path(&circle, &p, &ring_stroke, Transform::identity(), None);
-                        }
-                    }
-                    // Singularity core glow + event-horizon dot.
-                    let core_r = if detailed { 4.2 } else { 2.5 };
-                    if let Some(dot) = PathBuilder::from_circle(cx, cy, core_r) {
-                        let mut dot_paint = Paint::default();
-                        dot_paint.set_color_rgba8(236, 198, 255, 245);
-                        dot_paint.anti_alias = true;
-                        pixmap.fill_path(&dot, &dot_paint, FillRule::Winding, Transform::identity(), None);
-                    }
-                    if detailed && let Some(inner) = PathBuilder::from_circle(cx, cy, 1.8) {
-                        let mut inner_paint = Paint::default();
-                        inner_paint.set_color_rgba8(18, 10, 36, 255);
-                        inner_paint.anti_alias = true;
-                        pixmap.fill_path(&inner, &inner_paint, FillRule::Winding, Transform::identity(), None);
-                    }
+    for (idx, &field) in fields.iter().enumerate() {
+        match field.kind {
+            FieldKind::GravitationalWell
+            | FieldKind::KerrBlackHole
+            | FieldKind::ChargedBlackHole
+            | FieldKind::KerrNewmanBlackHole => {
+                let is_out_of_plane = field.offset_x_mm.abs() > 1.0 && field.offset_y_mm.abs() < 1.0;
+                let cy_mm = field.offset_y_mm.clamp(-y_max * 0.94, y_max * 0.94);
+                let y_key = (cy_mm * 10.0).round() as i32;
+                let has_paired_x = fields.iter().enumerate().any(|(other_idx, other)| {
+                    other_idx != idx
+                        && other.kind.is_black_hole()
+                        && ((other.offset_y_mm.clamp(-y_max * 0.94, y_max * 0.94) * 10.0).round() as i32) == y_key
+                        && other.offset_x_mm * field.offset_x_mm < -1.0
+                });
+                if (dense_bh || has_paired_x) && rendered_bh_y.contains(&(y_key, is_out_of_plane)) {
+                    continue;
                 }
+                rendered_bh_y.push((y_key, is_out_of_plane));
+
+                let (cx, cy) = to_px(z_mid, cy_mm);
+                draw_black_hole_2d(
+                    pixmap,
+                    field,
+                    cx,
+                    cy,
+                    semi,
+                    y_max,
+                    detailed,
+                    bh_layout,
+                    scale,
+                    is_out_of_plane,
+                    has_paired_x,
+                );
             }
             FieldKind::RadialGrin => {
                 // Emerald horizontal gradient bands visualizing radial refractive index profile.
@@ -1200,8 +1915,77 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'µ' => [0x00, 0x11, 0x11, 0x11, 0x1E, 0x10, 0x10],
         'λ' => [0x10, 0x08, 0x04, 0x0A, 0x0A, 0x11, 0x11],
         '×' => [0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x00],
+        'ö' => [0x0A, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        'Ö' => [0x0A, 0x0E, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        '°' => [0x06, 0x09, 0x06, 0x00, 0x00, 0x00, 0x00],
         '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
         ' ' => [0x00; 7],
         _ => [0x00; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{einstein_grav_50, kerr_spin_50, reissner_charged_50, singulux_50};
+
+    #[test]
+    fn black_hole_metrics_and_singulux_40bh_render_distinct_valid_2d_diagrams_and_mini_cards() {
+        let schw = einstein_grav_50();
+        let kerr = kerr_spin_50();
+        let rn = reissner_charged_50();
+        let singulux = singulux_50();
+
+        let mut kn = einstein_grav_50();
+        for s in &mut kn.surfaces {
+            if let SurfaceKind::Field(ref mut f) = s.kind {
+                *f = OpticalField::kerr_newman_black_hole(1.8, 3.5, 0.72, 0.68, 22.0);
+            }
+        }
+
+        let mut kerr_retro = kerr.clone();
+        for s in &mut kerr_retro.surfaces {
+            if let SurfaceKind::Field(ref mut f) = s.kind {
+                *f = OpticalField::kerr_black_hole(1.8, 3.5, -0.95, 25.0);
+            }
+        }
+
+        let cases = [
+            ("schwarzschild", &schw),
+            ("kerr", &kerr),
+            ("kerr_retro", &kerr_retro),
+            ("reissner", &rn),
+            ("kerr_newman", &kn),
+            ("singulux_40bh", &singulux),
+        ];
+
+        let mut full_pngs: Vec<(&str, Vec<u8>)> = Vec::with_capacity(cases.len());
+        let mut mini_rgbas: Vec<(&str, Vec<u8>)> = Vec::with_capacity(cases.len());
+
+        for (label, lens) in cases {
+            let png = render_ray_diagram_png(lens, lens.max_aperture, 640, 340).expect("render 2D BH PNG");
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "{label} 2D PNG header invalid");
+
+            let mini = render_mini_optics_card_rgba(lens, lens.max_aperture, 220, 110);
+            assert_eq!(mini.len(), 220 * 110 * 4, "{label} mini card RGBA length mismatch");
+
+            full_pngs.push((label, png));
+            mini_rgbas.push((label, mini));
+        }
+
+        for i in 0..cases.len() {
+            for j in (i + 1)..cases.len() {
+                assert_ne!(
+                    full_pngs[i].1, full_pngs[j].1,
+                    "2D full diagrams for '{}' and '{}' must differ",
+                    full_pngs[i].0, full_pngs[j].0
+                );
+                assert_ne!(
+                    mini_rgbas[i].1, mini_rgbas[j].1,
+                    "2D mini cards for '{}' and '{}' must differ",
+                    mini_rgbas[i].0, mini_rgbas[j].0
+                );
+            }
+        }
     }
 }

@@ -11,6 +11,49 @@ pub const LAMBDA_C_NM: f64 = 656.2725;
 /// Fraunhofer g-line wavelength (Mercury violet) in nanometers.
 pub const LAMBDA_G_NM: f64 = 435.8343;
 
+/// Physical bulk spectral absorption and volumetric Mie/Rayleigh scattering parameters for an
+/// optical material (used when realistic material optics are enabled).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MaterialOptics {
+    /// Beer-Lambert absorption coefficients `mu_a(lambda)` in `mm^-1` at the 7 standard tracing
+    /// wavelengths `[440, 480, 520, 560, 600, 640, 680]` nm (`T = exp(-mu_a * path_mm)`).
+    pub absorption_per_mm: [f64; 7],
+    /// Volumetric Mie / Rayleigh scattering coefficient `mu_s` in `mm^-1` (`0.0` for clear media).
+    pub scatter_per_mm: f64,
+    /// Characteristic single-scatter angular width in radians for forward-peaked scattering.
+    pub scatter_angle_rad: f64,
+    /// Linear RGB tint of multiple-scattered volumetric subsurface glow (e.g. cheddar amber or
+    /// milky mozzarella ivory).
+    pub scatter_tint_rgb: [f32; 3],
+}
+
+impl MaterialOptics {
+    /// Completely lossless, non-scattering idealized dielectric medium.
+    pub const CLEAR: Self = Self {
+        absorption_per_mm: [0.0; 7],
+        scatter_per_mm: 0.0,
+        scatter_angle_rad: 0.0,
+        scatter_tint_rgb: [1.0, 1.0, 1.0],
+    };
+
+    /// Evaluates the Beer-Lambert absorption coefficient `mu_a` (`mm^-1`) at arbitrary
+    /// `wavelength_nm` by piecewise-linear interpolation across the 7 anchor wavelengths.
+    #[inline]
+    pub fn absorption_at(&self, wavelength_nm: f64) -> f64 {
+        const WL: [f64; 7] = [440.0, 480.0, 520.0, 560.0, 600.0, 640.0, 680.0];
+        if wavelength_nm <= WL[0] {
+            return self.absorption_per_mm[0];
+        }
+        if wavelength_nm >= WL[6] {
+            return self.absorption_per_mm[6];
+        }
+        let pos = (wavelength_nm - WL[0]) / 40.0;
+        let i0 = (pos.floor() as usize).min(5);
+        let t = (pos - i0 as f64).clamp(0.0, 1.0);
+        self.absorption_per_mm[i0] * (1.0 - t) + self.absorption_per_mm[i0 + 1] * t
+    }
+}
+
 /// Optical glass medium defined by refractive index `n_d`, Abbe number `v_d`,
 /// and optional relative partial dispersion `P_{g,F}` for accurate violet/blue curvature.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -232,6 +275,113 @@ impl Glass {
             return 1.0;
         }
         if n.abs() < 0.05 { 0.05_f64.copysign(n) } else { n }
+    }
+
+    /// Returns the physical Beer-Lambert spectral absorption and volumetric Mie scattering
+    /// properties for this optical medium (used when realistic material optics are enabled).
+    ///
+    /// Anchored to published optical transmission and food-emulsion optics:
+    /// - `Air`: zero absorption and zero scattering.
+    /// - `Water (H2O)`: Pope & Fry red-edge absorption giving a genuine crisp aqua tint through thick cells.
+    /// - `Liquid Cheddar`: annatto/carotenoid blue-violet absorption (`440–520 nm`) + butterfat/casein
+    ///   Mie turbidity giving a rich golden-amber cheddar tint and translucent dairy scatter glow.
+    /// - `Melted Mozzarella`: high-moisture stretch-curd casein micelle broadband Mie scattering with
+    ///   warm creamy-ivory translucent diffusion.
+    /// - Schott glasses: ultra-clear crowns and subtle realistic violet-edge warmth in dense flints.
+    pub fn material_optics(&self) -> MaterialOptics {
+        if self.is_air() {
+            return MaterialOptics::CLEAR;
+        }
+        match self.name.as_str() {
+            "Air" => MaterialOptics::CLEAR,
+            "Water (H2O)" => MaterialOptics {
+                // Pure H2O absorbs red/NIR preferentially while transmitting blue-cyan cleanly.
+                absorption_per_mm: [0.0002, 0.0003, 0.0009, 0.0022, 0.0065, 0.0125, 0.0180],
+                scatter_per_mm: 0.0006,
+                scatter_angle_rad: 0.015,
+                scatter_tint_rgb: [0.58, 0.90, 1.0],
+            },
+            "Liquid Cheddar" => MaterialOptics {
+                // Annatto / beta-carotene strongly absorbs 440-520 nm violet/blue/cyan and passes
+                // golden-amber/orange 580-680 nm, paired with emulsified butterfat Mie scattering.
+                absorption_per_mm: [0.36, 0.28, 0.135, 0.044, 0.013, 0.0085, 0.0075],
+                scatter_per_mm: 0.068,
+                scatter_angle_rad: 0.048,
+                scatter_tint_rgb: [1.0, 0.60, 0.12],
+            },
+            "Melted Mozzarella" => MaterialOptics {
+                // Stretched casein micelle emulsion: warm creamy ivory with strong broadband Mie haze.
+                absorption_per_mm: [0.048, 0.032, 0.020, 0.013, 0.010, 0.009, 0.009],
+                scatter_per_mm: 0.095,
+                scatter_angle_rad: 0.064,
+                scatter_tint_rgb: [1.0, 0.95, 0.84],
+            },
+            // Schott borosilicate & dense crowns (ultra-clear optical glass).
+            "N-BK7" | "N-SK16" | "N-LAK9" | "N-BAF10" => MaterialOptics {
+                absorption_per_mm: [0.0005, 0.0003, 0.0002, 0.0002, 0.0002, 0.0002, 0.0003],
+                scatter_per_mm: 0.0,
+                scatter_angle_rad: 0.0,
+                scatter_tint_rgb: [1.0, 1.0, 1.0],
+            },
+            // High-index lanthanum & dense flints (subtle UV/violet-edge vintage glass warmth).
+            "N-LAF2" | "N-LASF44" | "N-LASF41" | "N-F2" | "N-SF1" | "N-SF6" | "N-SF11" | "N-SF57" => MaterialOptics {
+                absorption_per_mm: [0.0016, 0.0009, 0.0005, 0.0003, 0.0003, 0.0003, 0.0004],
+                scatter_per_mm: 0.0,
+                scatter_angle_rad: 0.0,
+                scatter_tint_rgb: [1.0, 0.98, 0.94],
+            },
+            // Exotic lab optical media.
+            "Metamaterial (n=-1.5)" => MaterialOptics {
+                absorption_per_mm: [0.008, 0.010, 0.016, 0.018, 0.015, 0.011, 0.009],
+                scatter_per_mm: 0.0035,
+                scatter_angle_rad: 0.022,
+                scatter_tint_rgb: [0.76, 0.62, 1.0],
+            },
+            "Sub-Unity Plasma (n=0.65)" => MaterialOptics {
+                absorption_per_mm: [0.004, 0.005, 0.007, 0.010, 0.014, 0.018, 0.020],
+                scatter_per_mm: 0.010,
+                scatter_angle_rad: 0.028,
+                scatter_tint_rgb: [0.55, 0.88, 1.0],
+            },
+            "Unobtainium (n=3.2)" => MaterialOptics {
+                absorption_per_mm: [0.006, 0.004, 0.003, 0.004, 0.007, 0.009, 0.011],
+                scatter_per_mm: 0.001,
+                scatter_angle_rad: 0.012,
+                scatter_tint_rgb: [0.68, 1.0, 0.86],
+            },
+            "Hyper-Prism (Vd=4)" | "Anomalous (Vd=-12)" => MaterialOptics {
+                absorption_per_mm: [0.012, 0.007, 0.004, 0.003, 0.003, 0.004, 0.005],
+                scatter_per_mm: 0.0015,
+                scatter_angle_rad: 0.015,
+                scatter_tint_rgb: [1.0, 0.82, 0.72],
+            },
+            _ => {
+                // Custom glasses: subtle physical absorption derived from refractive index regime.
+                if self.n_d < 0.0 {
+                    MaterialOptics {
+                        absorption_per_mm: [0.007, 0.009, 0.014, 0.015, 0.013, 0.010, 0.008],
+                        scatter_per_mm: 0.003,
+                        scatter_angle_rad: 0.02,
+                        scatter_tint_rgb: [0.78, 0.66, 1.0],
+                    }
+                } else if self.n_d < 1.0 {
+                    MaterialOptics {
+                        absorption_per_mm: [0.004, 0.005, 0.007, 0.010, 0.013, 0.016, 0.018],
+                        scatter_per_mm: 0.008,
+                        scatter_angle_rad: 0.025,
+                        scatter_tint_rgb: [0.60, 0.90, 1.0],
+                    }
+                } else {
+                    let flint_bias = if self.v_d.abs() > 1.0 && self.v_d.abs() < 40.0 { 0.0015 } else { 0.0005 };
+                    MaterialOptics {
+                        absorption_per_mm: [flint_bias, flint_bias * 0.6, 0.0003, 0.0002, 0.0002, 0.0002, 0.0003],
+                        scatter_per_mm: 0.0,
+                        scatter_angle_rad: 0.0,
+                        scatter_tint_rgb: [1.0, 0.99, 0.96],
+                    }
+                }
+            }
+        }
     }
 }
 

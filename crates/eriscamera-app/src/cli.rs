@@ -320,8 +320,9 @@ impl From<ColorSpaceArg> for ColorSpace {
 /// Shared optical & export flags accepted by both `render` and `batch`.
 #[derive(Debug, Clone, Args)]
 pub struct OpticalCliArgs {
-    /// Lens ID (`zeiss-planar-50`, `einstein-grav-50`, `hypercentric-35`, `veselago-meta-50`,
-    /// `singulux-50`, …), path to a `.erislens` / `.json` file, or `"bypass"`.
+    /// Lens ID (`zeiss-planar-50`, `einstein-grav-50`, `kerr-spin-50`, `reissner-charged-50`,
+    /// `singulux-50`, `ergolux-50`, `coulomblux-50`, `fromagelux-85`, `hypercentric-35`,
+    /// `veselago-meta-50`, …), path to a `.erislens` / `.json` file, or `"bypass"`.
     #[arg(long, default_value = "zeiss-planar-50")]
     pub lens: String,
 
@@ -413,6 +414,11 @@ pub struct OpticalCliArgs {
     /// Output color gamut (`p3` Display P3 or `srgb`).
     #[arg(long = "color-space", value_enum, default_value_t = ColorSpaceArg::P3)]
     pub color_space: ColorSpaceArg,
+
+    /// Disable realistic material optics (Beer-Lambert spectral tinting & Mie haze), treating
+    /// cheese, water, and glass elements as idealized lossless dielectrics.
+    #[arg(long = "ideal-materials")]
+    pub ideal_materials: bool,
 
     /// Prepend a matte-black gallery top banner showing lens specs, weight, 2D slice, and 3D iso.
     #[arg(long)]
@@ -654,6 +660,7 @@ fn apply_optical_args(session: &mut PhotoSession, opts: &OpticalCliArgs) -> Resu
     };
 
     session.output_color_space = opts.color_space.into();
+    session.set_realistic_materials(!opts.ideal_materials);
     session.show_lens_banner = opts.banner;
     session.character.tonemap_curve = opts.tonemap.into();
 
@@ -702,6 +709,7 @@ fn build_engine_for_cli(opts: &OpticalCliArgs) -> ErisCameraEngine {
     cfg.depth_resolution = opts.depth_res.into();
     cfg.output_color_space = opts.color_space.into();
     cfg.distance_mapping = opts.mapping.into();
+    cfg.realistic_materials = !opts.ideal_materials;
     if let DepthArg::S = opts.depth {
         cfg.depth_model = DepthModelVariant::Small;
     } else if let DepthArg::B = opts.depth {
@@ -943,10 +951,10 @@ pub fn format_lenses_table_with_custom(custom_lenses: &[LensPrescription]) -> St
 fn append_lens_section(out: &mut String, title: &str, lenses: &[LensPrescription]) {
     out.push_str(&format!("{title}\n"));
     out.push_str(&format!(
-        "{:<18} {:<36} {:<8} {:>7} {:>7} {:>6} {:>6} {:>10} {:>10}  {}\n",
+        "{:<20} {:<38} {:<8} {:>7} {:>7} {:>6} {:>6} {:>10} {:>10}  {}\n",
         "ID", "NAME", "LAYOUT", "EFL", "BFL", "MAX f/", "BLADES", "CORNER VIG", "DISTORTION", "WEIGHT"
     ));
-    out.push_str(&"-".repeat(142));
+    out.push_str(&"-".repeat(148));
     out.push('\n');
 
     for lens in lenses {
@@ -956,11 +964,11 @@ fn append_lens_section(out: &mut String, title: &str, lenses: &[LensPrescription
         let corner_psf =
             trace_single_psf_diopters(lens, lens.max_aperture, 2.0, 0.0, 1.0, 17, 512, SpectralTarget::LinearSrgb);
         let corner_vig_pct = (1.0 - corner_psf.transmittance) * 100.0;
-        let name: String = lens.full_name.chars().take(36).collect();
+        let name: String = lens.full_name.chars().take(38).collect();
         let weight = estimate_lens_mass(lens).format_compact();
 
         out.push_str(&format!(
-            "{:<18} {:<36} {:<8} {:>5.1}mm {:>5.1}mm {:>6} {:>6} {:>9.0}% {:>+9.2}%  {}\n",
+            "{:<20} {:<38} {:<8} {:>5.1}mm {:>5.1}mm {:>6} {:>6} {:>9.0}% {:>+9.2}%  {}\n",
             lens.id,
             name,
             format!("{}E/{}G", lens.elements, lens.groups),
@@ -1358,15 +1366,40 @@ mod tests {
         assert!((session.extra_focus_points[1].distance_m - 4.5).abs() < 1e-4);
         assert_eq!(session.perspective_warp_override, Some(-0.65));
 
-        // 3. Exotic catalog lens resolution works for all 4 lab presets (9 total catalog lenses).
-        assert_eq!(exotic_lenses().len(), 4);
-        assert_eq!(all_catalog_lenses().len(), 9);
-        for id in ["einstein-grav-50", "hypercentric-35", "veselago-meta-50", "singulux-50"] {
+        // 3. Exotic catalog lens resolution works for all 9 lab presets (14 total catalog lenses).
+        assert_eq!(exotic_lenses().len(), 9);
+        assert_eq!(all_catalog_lenses().len(), 14);
+        for id in [
+            "einstein-grav-50",
+            "kerr-spin-50",
+            "reissner-charged-50",
+            "singulux-50",
+            "ergolux-50",
+            "coulomblux-50",
+            "fromagelux-85",
+            "hypercentric-35",
+            "veselago-meta-50",
+        ] {
             let resolved = resolve_lens_arg(id).expect("resolve exotic id").expect("not bypass");
             assert_eq!(resolved.id, id);
         }
-        let legacy = resolve_lens_arg("blackhole-quad-50").expect("resolve legacy alias").expect("not bypass");
-        assert_eq!(legacy.id, "singulux-50");
+        assert_eq!(resolve_lens_arg("blackhole-quad-50").unwrap().unwrap().id, "singulux-50");
+        assert_eq!(resolve_lens_arg("kerr").unwrap().unwrap().id, "kerr-spin-50");
+        assert_eq!(resolve_lens_arg("reissner").unwrap().unwrap().id, "reissner-charged-50");
+        assert_eq!(resolve_lens_arg("ergolux").unwrap().unwrap().id, "ergolux-50");
+        assert_eq!(resolve_lens_arg("coulomblux").unwrap().unwrap().id, "coulomblux-50");
+        assert_eq!(resolve_lens_arg("fromagelux").unwrap().unwrap().id, "fromagelux-85");
+        assert_eq!(resolve_lens_arg("cheese-85").unwrap().unwrap().id, "fromagelux-85");
+
+        // Verify `--ideal-materials` toggles `session.realistic_materials` (default true -> false).
+        assert!(session.realistic_materials, "realistic_materials should default to true");
+        let ideal_cli =
+            Cli::try_parse_from(["eriscamera", "render", "--studio-sample", "--ideal-materials", "-o", "ideal.jpg"])
+                .expect("parse --ideal-materials");
+        let Some(Command::Render(ir)) = ideal_cli.command else { panic!("expected Render command") };
+        assert!(ir.optical.ideal_materials);
+        apply_optical_args(&mut session, &ir.optical).expect("apply --ideal-materials");
+        assert!(!session.realistic_materials, "--ideal-materials must disable realistic_materials");
 
         // 4. `.erislens` file path resolution works for render & ray-diagram.
         let mut custom = eriscamera_optics::veselago_meta_50();
@@ -1397,11 +1430,11 @@ mod tests {
         let missing_err = resolve_lens_arg("/tmp/definitely-does-not-exist.erislens").unwrap_err();
         assert!(missing_err.contains("not found"), "unexpected error: {missing_err}");
 
-        // 5. `lenses` table lists Classic, Exotic Lab (including 16-BH Quadruplet), Custom, and WEIGHT column.
+        // 5. `lenses` table lists Classic, Exotic Lab (including Kerr, RN & 40-BH Singulux), Custom, and WEIGHT column.
         let table = format_lenses_table_with_custom(&[custom]);
         let planar_weight = estimate_lens_mass(&eriscamera_optics::zeiss_planar_50()).format_compact();
         let einstein_weight = estimate_lens_mass(&eriscamera_optics::einstein_grav_50()).format_compact();
-        let bh16_weight = estimate_lens_mass(&eriscamera_optics::schwarzschild_quad_50()).format_compact();
+        let singulux_weight = estimate_lens_mass(&eriscamera_optics::singulux_50()).format_compact();
         for needle in [
             "CLASSIC LENSES",
             "WEIGHT",
@@ -1410,11 +1443,22 @@ mod tests {
             "EXOTIC LAB PRESETS",
             "einstein-grav-50",
             einstein_weight.as_str(),
+            "kerr-spin-50",
+            "a*=+0.95",
+            "reissner-charged-50",
+            "q=0.92",
             "hypercentric-35",
             "veselago-meta-50",
             "singulux-50",
             "Singulux 50mm f/2.8 APO-GR",
-            bh16_weight.as_str(),
+            "ergolux-50",
+            "Ergolux 50mm f/2.4 APO-Kerr",
+            "coulomblux-50",
+            "Coulomblux 50mm f/2.0 APO-RN",
+            "fromagelux-85",
+            "Fromagelux 85mm f/4.0 ASPH",
+            singulux_weight.as_str(),
+            "Earths",
             "Moons",
             "CUSTOM LENSES",
             "cli-custom-lab-50",

@@ -13,7 +13,9 @@ pub use banner::{
     prepend_banner_rgba8, recommended_banner_height, render_lens_banner_rgba8,
 };
 pub use config::{AppConfig, CONFIG_VERSION, DATA_DIR_ENV, app_support_dir, custom_lenses_dir, psf_cache_dir};
-pub use engine::{ErisCameraEngine, estimate_depth_for_image, next_photo_id, psf_config_for};
+pub use engine::{
+    ErisCameraEngine, estimate_depth_for_image, next_photo_id, psf_config_for, psf_config_for_with_materials,
+};
 pub use error::CoreError;
 pub use psf_cache::{PsfAtlasCache, quantize_f_stop, quantize_focus_distance_m};
 pub use session::{DepthEngineChoice, FocusPoint, MAX_FOCUS_POINTS, PhotoSession};
@@ -381,9 +383,9 @@ bokeh_quality = "Interactive"
         .with_custom_lenses_dir(custom_dir.clone());
 
         assert_eq!(engine.lenses().len(), 5);
-        assert_eq!(engine.exotic_lenses().len(), 4);
+        assert_eq!(engine.exotic_lenses().len(), 9);
         assert_eq!(engine.custom_lenses().len(), 0);
-        assert_eq!(engine.all_lenses().len(), 9);
+        assert_eq!(engine.all_lenses().len(), 14);
 
         // Create and save a custom experimental lens.
         let mut custom = einstein_grav_50();
@@ -396,7 +398,7 @@ bokeh_quality = "Interactive"
         let saved_path = engine.save_custom_lens(custom.clone()).expect("save custom lens");
         assert!(saved_path.exists());
         assert_eq!(engine.custom_lenses().len(), 1);
-        assert_eq!(engine.all_lenses().len(), 10);
+        assert_eq!(engine.all_lenses().len(), 15);
         assert_eq!(engine.find_any_lens("lab-gravity-custom").unwrap().short_name, "GRAV CUSTOM");
 
         // Verify custom lenses auto-load cleanly on a fresh engine instance pointing to custom_dir!
@@ -432,18 +434,85 @@ bokeh_quality = "Interactive"
         engine.save_custom_lens(planar_override).expect("save built-in override");
         assert_eq!(engine.find_any_lens("zeiss-planar-50").unwrap().short_name, "PLANAR MOD");
 
-        // Verify v3 config without `advanced_mode` deserializes cleanly with advanced_mode = false.
+        // Verify v3 config without `advanced_mode` or `realistic_materials` deserializes cleanly.
         let cfg_path = dir.join("config_v3.toml");
         std::fs::write(&cfg_path, "config_version = 3\ndefault_aperture = 2.0\n").unwrap();
         let loaded_cfg = AppConfig::load_from(&cfg_path);
         assert!(!loaded_cfg.advanced_mode);
+        assert!(loaded_cfg.realistic_materials);
         assert!((loaded_cfg.default_aperture - 2.0).abs() < 1e-4);
 
         // Verify legacy RenderParams missing Optical Lab fields deserializes with neutral defaults.
         let legacy_rp: eriscamera_render::RenderParams = toml::from_str("").expect("deserialize legacy RenderParams");
+        assert!(legacy_rp.realistic_materials);
         assert!(legacy_rp.extra_focus_distances_m.is_empty());
         assert_eq!(legacy_rp.field_warp_center, [0.5, 0.5]);
         assert!((legacy_rp.field_warp_softening - 0.12).abs() < 1e-6);
+        assert!((legacy_rp.field_warp_spin - 0.0).abs() < 1e-6);
+        assert!((legacy_rp.field_warp_charge - 0.0).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn realistic_materials_toggle_and_black_hole_presets_propagate_end_to_end() {
+        let dir = unique_temp_dir("realistic-mat-and-bh");
+        let mut engine = ErisCameraEngine::with_dirs(
+            AppConfig::default(),
+            ModelRegistry::new(dir.join("models")),
+            PsfAtlasCache::new(Some(dir.join("psf"))),
+        );
+        assert!(engine.config.realistic_materials);
+
+        let mut session = engine.load_studio_sample_session(160, 108).unwrap();
+        assert!(session.realistic_materials);
+        assert!(session.build_render_params(eriscamera_render::BokehQuality::Interactive).realistic_materials);
+
+        // Toggling realistic_materials off updates RenderParams, persists across lens switches, and builds a distinct PSF atlas!
+        session.set_realistic_materials(false);
+        assert!(!session.realistic_materials);
+        assert!(!session.build_render_params(eriscamera_render::BokehQuality::Interactive).realistic_materials);
+
+        assert!(session.select_lens(Some("kerr-spin-50")));
+        assert!(!session.realistic_materials, "lens switch must preserve realistic_materials");
+        let p_kerr = session.build_render_params(eriscamera_render::BokehQuality::Interactive);
+        assert!(!p_kerr.realistic_materials);
+        assert_eq!(p_kerr.field_warp_kind, 6);
+        assert!((p_kerr.field_warp_spin - 0.95).abs() < 1e-4);
+        assert!((p_kerr.field_warp_charge - 0.0).abs() < 1e-4);
+
+        assert!(session.select_lens(Some("reissner-charged-50")));
+        let p_rn = session.build_render_params(eriscamera_render::BokehQuality::Interactive);
+        assert_eq!(p_rn.field_warp_kind, 7);
+        assert!((p_rn.field_warp_spin - 0.0).abs() < 1e-4);
+        assert!((p_rn.field_warp_charge - 0.92).abs() < 1e-4);
+
+        assert!(session.select_lens(Some("singulux-50")));
+        let p_sing = session.build_render_params(eriscamera_render::BokehQuality::Interactive);
+        assert_eq!(p_sing.field_warp_kind, 0, "balanced 40-BH Singulux must not enable single-BH screen warp");
+
+        // Verify realistic vs ideal PSF atlases produce distinct cache keys and material fields.
+        let mut cheddar = zeiss_planar_50();
+        for s in &mut cheddar.surfaces {
+            if matches!(s.kind, eriscamera_optics::SurfaceKind::Refract { .. }) && !s.glass.is_air() {
+                s.glass = eriscamera_optics::Glass::liquid_cheddar();
+            }
+        }
+        session.select_lens_prescription(cheddar);
+        session.set_realistic_materials(true);
+        let atlas_real = engine.atlas_for_session_live(&session, true).expect("realistic cheddar atlas");
+        assert!(atlas_real.realistic_materials);
+        assert!(atlas_real.material_haze > 0.4, "haze={}", atlas_real.material_haze);
+        assert!(atlas_real.material_blur_mm > 0.1, "blur_mm={}", atlas_real.material_blur_mm);
+        assert!(atlas_real.material_tint_rgb[0] > atlas_real.material_tint_rgb[2] * 3.0);
+
+        session.set_realistic_materials(false);
+        let atlas_ideal = engine.atlas_for_session_live(&session, true).expect("ideal cheddar atlas");
+        assert!(!atlas_ideal.realistic_materials);
+        assert_ne!(atlas_real.cache_key(), atlas_ideal.cache_key());
+        assert_eq!(atlas_ideal.material_tint_rgb, [1.0, 1.0, 1.0]);
+        assert!((atlas_ideal.material_haze - 0.0).abs() < 1e-6);
+        assert!((atlas_ideal.material_blur_mm - 0.0).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

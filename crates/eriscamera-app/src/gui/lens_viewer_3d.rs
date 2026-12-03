@@ -10,7 +10,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::{Rc, Weak};
 
 use block2::StackBlock;
-use eriscamera_optics::{FieldKind, LensPrescription, SurfaceKind, estimate_lens_mass};
+use eriscamera_optics::{LensPrescription, SurfaceKind, estimate_lens_mass};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -134,11 +134,8 @@ fn wrap_angle_deg(deg: f32) -> f32 {
 /// (e.g. `"Schwarzschild Quadruplet 50mm f/2.0 · 0E · 8 Black Holes · EFL 50.0mm"`).
 pub fn format_viewer_summary(lens: &LensPrescription, f_stop: f32) -> String {
     let p = lens.analyze_paraxial();
-    let grav_count = lens
-        .surfaces
-        .iter()
-        .filter(|s| matches!(s.kind, SurfaceKind::Field(f) if f.kind == FieldKind::GravitationalWell))
-        .count();
+    let grav_count =
+        lens.surfaces.iter().filter(|s| matches!(s.kind, SurfaceKind::Field(f) if f.kind.is_black_hole())).count();
     let field_count = lens.surfaces.iter().filter(|s| matches!(s.kind, SurfaceKind::Field(_))).count();
 
     let elem_summary = if lens.elements == 0 && grav_count > 0 {
@@ -1009,7 +1006,9 @@ impl LensViewer3dInner {
 
 #[cfg(test)]
 mod tests {
-    use eriscamera_optics::{OpticalField, OpticalSurface, einstein_grav_50, zeiss_planar_50};
+    use eriscamera_optics::{
+        OpticalField, OpticalSurface, einstein_grav_50, kerr_spin_50, reissner_charged_50, singulux_50, zeiss_planar_50,
+    };
 
     use super::*;
 
@@ -1068,5 +1067,12 @@ mod tests {
         assert!(bh_summary.contains("0E · 8 Black Holes"), "bh_summary={bh_summary}");
         assert!(bh_summary.contains("EFL "), "bh_summary={bh_summary}");
         assert!(bh_summary.contains("kg"), "expected relativistic mass in bh_summary={bh_summary}");
+
+        let singulux_summary = format_viewer_summary(&singulux_50(), 2.8);
+        assert!(singulux_summary.contains("0E · 40 Black Holes"), "singulux_summary={singulux_summary}");
+        let kerr_summary = format_viewer_summary(&kerr_spin_50(), 1.4);
+        assert!(kerr_summary.contains("a*=+0.95"), "kerr_summary={kerr_summary}");
+        let rn_summary = format_viewer_summary(&reissner_charged_50(), 1.4);
+        assert!(rn_summary.contains("q=0.92"), "rn_summary={rn_summary}");
     }
 }

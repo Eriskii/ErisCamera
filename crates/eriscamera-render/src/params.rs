@@ -100,12 +100,22 @@ impl Default for OpticalCharacterParams {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Complete optical rendering parameters for a single GPU frame or full-resolution export.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RenderParams {
     /// When `true` ("BYPASS / OFF" lens card), skips optical bokeh, distortion, glare, and vignetting.
     pub bypass_lens: bool,
+    /// When `true` (default), applies ray-traced Beer-Lambert spectral tinting, volumetric Mie
+    /// scattering haze, and subsurface diffusion blur for physical optical media (e.g. Liquid
+    /// Cheddar, Melted Mozzarella, Water, Schott glasses). When `false`, media act as ideal
+    /// lossless dielectrics.
+    #[serde(default = "default_true")]
+    pub realistic_materials: bool,
     /// Metric focus distance in meters (in raw scene coordinates prior to `distance_mapping`).
     pub focus_distance_m: f32,
     /// Selected shooting aperture f-number (e.g. `1.4`, `2.0`, `2.8`, or unconstrained down to `0.05`).
@@ -136,7 +146,8 @@ pub struct RenderParams {
     /// Lateral chromatic aberration radial RGB dispersion (`-2.0..=+2.0`).
     pub lateral_ca: f32,
     /// Open-air optical field screen-space warp kind (`0` = None, `1` = GravitationalWell,
-    /// `2` = RadialGrin, `3` = VortexTwist, `4` = ChromaticPrism, `5` = AcousticWave).
+    /// `2` = RadialGrin, `3` = VortexTwist, `4` = ChromaticPrism, `5` = AcousticWave,
+    /// `6` = KerrBlackHole, `7` = ChargedBlackHole, `8` = KerrNewmanBlackHole).
     pub field_warp_kind: u32,
     /// Open-air optical field warp strength (`0.0` = inactive).
     pub field_warp_strength: f32,
@@ -144,14 +155,22 @@ pub struct RenderParams {
     pub field_warp_center: [f32; 2],
     /// Open-air optical field core softening radius in normalized image units (default `0.12`).
     pub field_warp_softening: f32,
-    /// Kind-specific optical field parameter (prism angle in degrees or acoustic wave frequency).
+    /// Kind-specific optical field parameter (prism angle in degrees, acoustic wave frequency,
+    /// or black-hole spin-axis tilt in degrees).
     pub field_warp_param: f32,
+    /// Dimensionless Kerr spin parameter `a*` in `[-1.0, 1.0]` for spinning black-hole lensing.
+    #[serde(default)]
+    pub field_warp_spin: f32,
+    /// Dimensionless Reissner-Nordström charge ratio `q` in `[0.0, 1.0]` for charged black-hole lensing.
+    #[serde(default)]
+    pub field_warp_charge: f32,
 }
 
 impl Default for RenderParams {
     fn default() -> Self {
         Self {
             bypass_lens: false,
+            realistic_materials: true,
             focus_distance_m: 1.25,
             f_stop: 1.4,
             distance_mapping: DistanceMapping::EquivMag,
@@ -177,6 +196,8 @@ impl Default for RenderParams {
             field_warp_center: [0.5, 0.5],
             field_warp_softening: 0.12,
             field_warp_param: 0.0,
+            field_warp_spin: 0.0,
+            field_warp_charge: 0.0,
         }
     }
 }
@@ -202,25 +223,44 @@ impl RenderParams {
             }
         };
 
-        let (field_warp_kind, field_warp_strength, field_warp_center, field_warp_softening, field_warp_param) =
-            if let Some(field) = lens.unbalanced_primary_field() {
-                let kind = match field.kind {
-                    FieldKind::GravitationalWell => 1u32,
-                    FieldKind::RadialGrin => 2u32,
-                    FieldKind::VortexTwist => 3u32,
-                    FieldKind::ChromaticPrism => 4u32,
-                    FieldKind::AcousticWave => 5u32,
-                };
-                let cx = 0.5 + (field.offset_x_mm as f32 / 40.0).clamp(-0.45, 0.45);
-                let cy = 0.5 - (field.offset_y_mm as f32 / 40.0).clamp(-0.45, 0.45);
-                let soft = (field.softening_mm as f32 / 25.0).clamp(0.03, 0.5);
-                (kind, field.strength as f32, [cx, cy], soft, field.param as f32)
-            } else {
-                (0u32, 0.0, [0.5, 0.5], 0.12, 0.0)
+        let (
+            field_warp_kind,
+            field_warp_strength,
+            field_warp_center,
+            field_warp_softening,
+            field_warp_param,
+            field_warp_spin,
+            field_warp_charge,
+        ) = if let Some(field) = lens.unbalanced_primary_field() {
+            let kind = match field.kind {
+                FieldKind::GravitationalWell => 1u32,
+                FieldKind::RadialGrin => 2u32,
+                FieldKind::VortexTwist => 3u32,
+                FieldKind::ChromaticPrism => 4u32,
+                FieldKind::AcousticWave => 5u32,
+                FieldKind::KerrBlackHole => 6u32,
+                FieldKind::ChargedBlackHole => 7u32,
+                FieldKind::KerrNewmanBlackHole => 8u32,
             };
+            let cx = 0.5 + (field.offset_x_mm as f32 / 40.0).clamp(-0.45, 0.45);
+            let cy = 0.5 - (field.offset_y_mm as f32 / 40.0).clamp(-0.45, 0.45);
+            let soft = (field.softening_mm as f32 / 25.0).clamp(0.03, 0.5);
+            (
+                kind,
+                field.strength as f32,
+                [cx, cy],
+                soft,
+                field.param as f32,
+                field.effective_spin() as f32,
+                field.effective_charge() as f32,
+            )
+        } else {
+            (0u32, 0.0, [0.5, 0.5], 0.12, 0.0, 0.0, 0.0)
+        };
 
         Self {
             bypass_lens: false,
+            realistic_materials: true,
             focus_distance_m,
             f_stop: lens.effective_f_stop(f64::from(f_stop)) as f32,
             distance_mapping: DistanceMapping::EquivMag,
@@ -240,6 +280,8 @@ impl RenderParams {
             field_warp_center,
             field_warp_softening,
             field_warp_param,
+            field_warp_spin,
+            field_warp_charge,
         }
     }
 }

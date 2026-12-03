@@ -33,14 +33,20 @@ fn glare_extract_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rgb = max((s0 + s1 + s2 + s3) * 0.25, vec3<f32>(0.0));
 
     let peak = max(rgb.r, max(rgb.g, rgb.b));
-    let knee = max(u.knee, 1e-4);
-    let soft = clamp(peak - u.threshold + knee, 0.0, 2.0 * knee);
-    let soft_contrib = (soft * soft) / (4.0 * knee);
-    let excess = max(peak - u.threshold, soft_contrib);
+    var glare_rgb: vec3<f32>;
+    if (u.threshold <= 1e-4) {
+        // Full-scene volumetric subsurface scattering field for turbid media (e.g. melted cheese).
+        glare_rgb = max(rgb / (1.0 + 0.04 * peak), vec3<f32>(0.0));
+    } else {
+        let knee = clamp(u.knee, 1e-4, u.threshold);
+        let soft = clamp(peak - u.threshold + knee, 0.0, 2.0 * knee);
+        let soft_contrib = (soft * soft) / (4.0 * knee);
+        let excess = max(peak - u.threshold, soft_contrib);
 
-    // Soft compression prevents extreme >100.0 HDR spikes from flooding the entire frame.
-    let scale = (excess / max(peak, 1e-5)) / (1.0 + 0.04 * peak);
-    let glare_rgb = max(rgb * scale, vec3<f32>(0.0));
+        // Soft compression prevents extreme >100.0 HDR spikes from flooding the entire frame.
+        let scale = (excess / max(peak, 1e-5)) / (1.0 + 0.04 * peak);
+        glare_rgb = max(rgb * scale, vec3<f32>(0.0));
+    }
 
     textureStore(out_tex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(glare_rgb, 1.0));
 }

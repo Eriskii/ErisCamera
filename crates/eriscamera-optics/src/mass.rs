@@ -4,7 +4,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::field::FieldKind;
 use crate::glass::Glass;
 use crate::prescription::LensPrescription;
 use crate::surface::SurfaceKind;
@@ -13,9 +12,14 @@ use crate::surface::SurfaceKind;
 const C_M_PER_S: f64 = 299_792_458.0;
 /// Newtonian gravitational constant (m^3 kg^-1 s^-2, CODATA 2018).
 const G_SI: f64 = 6.674_30e-11;
+/// Vacuum electric permittivity `epsilon_0` (F/m, CODATA 2018).
+const EPSILON_0_SI: f64 = 8.854_187_812_8e-12;
 /// Mass (kg) per 1 millimeter of Schwarzschild radius `r_s = 2 G M / c^2`:
 /// `M / r_s(mm) = 1e-3 * c^2 / (2 G) ≈ 6.73317655e23 kg/mm`.
 pub const KG_PER_SCHWARZSCHILD_MM: f64 = 1e-3 * (C_M_PER_S * C_M_PER_S) / (2.0 * G_SI);
+/// Extremal Reissner-Nordström charge-to-mass ratio `Q_max / M = sqrt(4 * pi * epsilon_0 * G)` in C/kg
+/// (`≈ 8.617226e-11 C/kg`).
+pub const COULOMBS_PER_EXTREMAL_KG: f64 = 8.617_226_127e-11;
 
 /// Reference astronomical masses in kilograms for intuitive black-hole weight readouts.
 const MOON_MASS_KG: f64 = 7.342e22;
@@ -23,25 +27,37 @@ const EARTH_MASS_KG: f64 = 5.972_2e24;
 const JUPITER_MASS_KG: f64 = 1.898_2e27;
 const SOLAR_MASS_KG: f64 = 1.988_47e30;
 
-/// Physical mass breakdown for a [`LensPrescription`].
+/// Physical mass, spin, and electric charge breakdown for a [`LensPrescription`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LensMassEstimate {
     /// Total optical element volume in cubic centimeters (`cm^3`).
     pub glass_volume_cm3: f64,
-    /// Total optical glass / water / metamaterial element mass in grams (`g`).
+    /// Total optical glass / water / liquid cheese / metamaterial element mass in grams (`g`).
     pub glass_mass_grams: f64,
     /// Estimated mechanical barrel, helicoid, mount, and iris diaphragm mass in grams (`g`).
     /// Zero for pure open-air vacuum field lenses with no glass elements.
     pub barrel_mass_grams: f64,
     /// Combined conventional mass (`glass_mass_grams + barrel_mass_grams`) in grams (`g`).
     pub total_conventional_grams: f64,
-    /// Number of gravitational black-hole field singularities (`FieldKind::GravitationalWell`).
+    /// Number of gravitational black-hole singularities (Schwarzschild, Kerr, RN, or Kerr-Newman).
     pub black_hole_count: u32,
     /// Sum of signed effective Schwarzschild radii (`mm`) derived from the ray-tracer's Einstein
     /// deflection law `2 r_s / b = 0.18 * strength * L_eff / b => r_s = 0.09 * strength * L_eff`.
     pub total_schwarzschild_radius_mm: f64,
     /// Total relativistic black-hole mass in kilograms (`kg`), signed for repulsive anti-gravity.
     pub black_hole_mass_kg: f64,
+    /// Largest signed Kerr dimensionless spin `a* = J c / (G M^2)` among black holes (`-1..=1`).
+    #[serde(default)]
+    pub max_spin_dimensionless: f64,
+    /// Sum of Kerr spin angular momenta `J = a* G M^2 / c` in joule-seconds (`J·s`).
+    #[serde(default)]
+    pub total_spin_angular_momentum_js: f64,
+    /// Largest Reissner-Nordström dimensionless charge ratio `q = Q / Q_max` among black holes (`0..=1`).
+    #[serde(default)]
+    pub max_charge_dimensionless: f64,
+    /// Sum of Reissner-Nordström black-hole electric charges `Q = q * sqrt(4 pi eps_0 G) * M` in Coulombs (`C`).
+    #[serde(default)]
+    pub total_charge_coulombs: f64,
 }
 
 impl LensMassEstimate {
@@ -51,10 +67,17 @@ impl LensMassEstimate {
     }
 
     /// Concise human-readable weight readout suitable for banners, HUDs, and CLI tables
-    /// (e.g. `"342 g"`, `"1.14 kg"`, `"3.81e23 kg (5.2 Moons)"`, `"1.92e26 kg (32.1 Earths)"`).
+    /// (e.g. `"342 g"`, `"1.14 kg"`, `"3.81e23 kg (5.2 Moons)"`, `"3.81e23 kg (5.2 Moons) · a*=+0.95"`).
     pub fn format_compact(&self) -> String {
         if self.has_black_holes() {
-            format_relativistic_mass(self.black_hole_mass_kg)
+            let mut s = format_relativistic_mass(self.black_hole_mass_kg);
+            if self.max_spin_dimensionless.abs() > 1e-3 {
+                s.push_str(&format!(" · a*={:+.2}", self.max_spin_dimensionless));
+            }
+            if self.max_charge_dimensionless > 1e-3 {
+                s.push_str(&format!(" · q={:.2}", self.max_charge_dimensionless));
+            }
+            s
         } else {
             format_conventional_grams(self.total_conventional_grams)
         }
@@ -65,14 +88,29 @@ impl LensMassEstimate {
         if self.has_black_holes() {
             let bh = format_relativistic_mass(self.black_hole_mass_kg);
             let plural = if self.black_hole_count == 1 { "BH" } else { "BHs" };
+            let mut extras = String::new();
+            if self.max_spin_dimensionless.abs() > 1e-3 {
+                extras.push_str(&format!(
+                    " · a*={:+.2} (J={})",
+                    self.max_spin_dimensionless,
+                    format_sci(self.total_spin_angular_momentum_js, "J·s")
+                ));
+            }
+            if self.max_charge_dimensionless > 1e-3 {
+                extras.push_str(&format!(
+                    " · q={:.2} (Q={})",
+                    self.max_charge_dimensionless,
+                    format_sci(self.total_charge_coulombs, "C")
+                ));
+            }
             if self.total_conventional_grams >= 1.0 {
                 format!(
-                    "{bh} ({} {plural}) + {} glass/barrel",
+                    "{bh} ({} {plural}{extras}) + {} glass/barrel",
                     self.black_hole_count,
                     format_conventional_grams(self.total_conventional_grams)
                 )
             } else {
-                format!("{bh} ({} {plural} · 0 g glass)", self.black_hole_count)
+                format!("{bh} ({} {plural}{extras} · 0 g glass)", self.black_hole_count)
             }
         } else if self.glass_mass_grams > 0.05 {
             format!(
@@ -215,12 +253,17 @@ pub fn estimate_lens_mass(lens: &LensPrescription) -> LensMassEstimate {
         0.0
     };
 
-    // 3. Exact General-Relativistic Schwarzschild mass of all GravitationalWell fields.
+    // 3. Exact General-Relativistic Schwarzschild/Kerr/Reissner-Nordström mass, spin, and charge.
     //    Resolve co-located field groups identically to `trace.rs`:
     //    - Consecutive `thickness_mm <= 1e-6` fields preceding a thick field share the thick field's `L`.
     //    - A run of only `thickness_mm <= 1e-6` fields has effective length `L_eff = 1.0 mm`.
     let mut bh_count = 0u32;
     let mut total_rs_mm = 0.0_f64;
+    let mut max_spin = 0.0_f64;
+    let mut total_j_js = 0.0_f64;
+    let mut max_charge = 0.0_f64;
+    let mut total_q_c = 0.0_f64;
+    let q_ratio_exact = (4.0 * std::f64::consts::PI * EPSILON_0_SI * G_SI).sqrt();
     let mut idx = 0usize;
     while idx < lens.surfaces.len() {
         if let SurfaceKind::Field(first_field) = lens.surfaces[idx].kind {
@@ -236,13 +279,25 @@ pub fn estimate_lens_mass(lens: &LensPrescription) -> LensMassEstimate {
 
             for s in &lens.surfaces[idx..=end] {
                 if let SurfaceKind::Field(field) = s.kind
-                    && field.kind == FieldKind::GravitationalWell
+                    && field.kind.is_black_hole()
                     && field.strength.is_finite()
                 {
                     bh_count += 1;
                     // Ray-tracer law: Delta_u = -0.18 * strength * L_eff / b
                     // Einstein GR law: Delta_u = -2 * r_s / b  =>  r_s = 0.09 * strength * L_eff (mm)
-                    total_rs_mm += 0.09 * field.strength * eff_len_mm;
+                    let rs_mm = 0.09 * field.strength * eff_len_mm;
+                    total_rs_mm += rs_mm;
+                    let m_kg = rs_mm * KG_PER_SCHWARZSCHILD_MM;
+                    let a_star = field.effective_spin();
+                    let q_star = field.effective_charge();
+                    if a_star.abs() > max_spin.abs() {
+                        max_spin = a_star;
+                    }
+                    if q_star > max_charge {
+                        max_charge = q_star;
+                    }
+                    total_j_js += a_star * G_SI * m_kg * m_kg / C_M_PER_S;
+                    total_q_c += q_star * q_ratio_exact * m_kg.abs();
                 }
             }
             let _ = first_field;
@@ -262,7 +317,25 @@ pub fn estimate_lens_mass(lens: &LensPrescription) -> LensMassEstimate {
         black_hole_count: bh_count,
         total_schwarzschild_radius_mm: total_rs_mm,
         black_hole_mass_kg: bh_mass_kg,
+        max_spin_dimensionless: max_spin,
+        total_spin_angular_momentum_js: total_j_js,
+        max_charge_dimensionless: max_charge,
+        total_charge_coulombs: total_q_c,
     }
+}
+
+fn format_sci(val: f64, unit: &str) -> String {
+    if !val.is_finite() {
+        return format!("∞ {unit}");
+    }
+    if val.abs() < 1e-30 {
+        return format!("0 {unit}");
+    }
+    let sign = if val < 0.0 { "-" } else { "" };
+    let abs_v = val.abs();
+    let exp = abs_v.log10().floor() as i32;
+    let mantissa = abs_v / 10.0_f64.powi(exp);
+    format!("{sign}{mantissa:.2}e{exp} {unit}")
 }
 
 fn format_conventional_grams(grams: f64) -> String {
@@ -361,11 +434,11 @@ mod tests {
         assert!(m_ein.format_compact().contains("Moons"), "einstein weight: {}", m_ein.format_compact());
         assert!(m_ein.format_detailed().contains("glass/barrel"));
 
-        // 16-Black-Hole Scherzer-Krivanek Quadruplet has 0 g glass and planetary-scale Schwarzschild mass!
-        let m_bh16 = estimate_lens_mass(&schwarzschild_quad_50());
-        assert!(m_bh16.has_black_holes());
-        assert_eq!(m_bh16.black_hole_count, 16);
-        assert!((m_bh16.total_conventional_grams).abs() < 1e-9);
-        assert!(m_bh16.black_hole_mass_kg > 1e25, "16-BH mass={}", m_bh16.format_detailed());
+        // 40-Black-Hole horizon-safe Singulux 50 has 0 g glass and planetary-scale Schwarzschild mass!
+        let m_bh40 = estimate_lens_mass(&schwarzschild_quad_50());
+        assert!(m_bh40.has_black_holes());
+        assert_eq!(m_bh40.black_hole_count, 40);
+        assert!((m_bh40.total_conventional_grams).abs() < 1e-9);
+        assert!(m_bh40.black_hole_mass_kg > 1e25, "40-BH mass={}", m_bh40.format_detailed());
     }
 }

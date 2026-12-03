@@ -8,7 +8,7 @@ use std::rc::Rc;
 use eriscamera_depth::{DepthModelVariant, DepthResolution, DistanceMapping, ModelComponent};
 use eriscamera_image::ToneMapCurve;
 use eriscamera_optics::{
-    FieldKind, LensPrescription, PerspectiveMode, SurfaceKind, estimate_lens_mass, render_mini_optics_card_rgba,
+    LensPrescription, PerspectiveMode, SurfaceKind, estimate_lens_mass, render_mini_optics_card_rgba,
 };
 use eriscamera_render::{OpticalCharacterParams, ViewMode};
 use objc2::rc::Retained;
@@ -43,8 +43,18 @@ pub const LENS_GRID_ORDER: [Option<&str>; 6] = [
     Some("canon-fd-55"),
 ];
 
-/// Ordered exotic Optical Lab lens preset IDs for the Advanced segmented picker.
-pub const EXOTIC_LAB_IDS: [&str; 4] = ["einstein-grav-50", "hypercentric-35", "veselago-meta-50", "singulux-50"];
+/// Ordered exotic Optical Lab lens preset IDs for the Advanced 3×3 segmented picker.
+pub const EXOTIC_LAB_IDS: [&str; 9] = [
+    "einstein-grav-50",
+    "kerr-spin-50",
+    "reissner-charged-50",
+    "singulux-50",
+    "ergolux-50",
+    "coulomblux-50",
+    "fromagelux-85",
+    "hypercentric-35",
+    "veselago-meta-50",
+];
 
 const PERSPECTIVE_MODES: [PerspectiveMode; 3] =
     [PerspectiveMode::Entocentric, PerspectiveMode::Telecentric, PerspectiveMode::Hypercentric];
@@ -90,6 +100,8 @@ pub enum UiAction {
     SetMicroContrast(f32),
     SetExposureEv(f32),
     SetToneMap(ToneMapCurve),
+    SetRealisticMaterials(bool),
+    ToggleRealisticMaterials,
     SetShowLensBanner(bool),
     ToggleShowLensBanner,
     ResetCharacter,
@@ -131,6 +143,7 @@ pub struct InspectorSyncState {
     pub focus_distance_m: f32,
     pub focus_point_count: usize,
     pub character: OpticalCharacterParams,
+    pub realistic_materials: bool,
     pub show_lens_banner: bool,
     pub depth_backend_name: String,
     pub selected_tier: DepthModelVariant,
@@ -186,6 +199,7 @@ pub struct InspectorPanel {
     sl_micro_contrast: LabeledSlider,
     sl_exposure: LabeledSlider,
     tonemap_seg: Retained<NSSegmentedControl>,
+    realistic_materials_check: Retained<NSButton>,
     show_lens_banner_check: Retained<NSButton>,
 
     // Section 5: Depth Pro 2
@@ -201,7 +215,9 @@ pub struct InspectorPanel {
 
     // Section 6: Optical Lab (Advanced) — strictly hidden when `advanced_mode == false`
     advanced_container: Retained<FlippedView>,
-    exotic_seg: Retained<NSSegmentedControl>,
+    exotic_seg_row1: Retained<NSSegmentedControl>,
+    exotic_seg_row2: Retained<NSSegmentedControl>,
+    exotic_seg_row3: Retained<NSSegmentedControl>,
     custom_lens_popup: Retained<NSPopUpButton>,
     custom_lens_ids: Rc<RefCell<Vec<String>>>,
     last_custom_lenses: RefCell<Vec<(String, String)>>,
@@ -664,6 +680,21 @@ impl InspectorPanel {
         seg_actions.push(tm_action);
 
         y += 32.0;
+        let cb_mat = Rc::clone(&on_action);
+        let (realistic_materials_check, mat_action) = make_checkbox(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, 18.0)),
+            "Realistic Materials (Tint & Haze)",
+            true,
+            move |checked| cb_mat(UiAction::SetRealisticMaterials(checked)),
+        );
+        realistic_materials_check.setToolTip(Some(&NSString::from_str(
+            "Simulate Beer-Lambert spectral absorption and Mie haze for Liquid Cheddar, Melted Mozzarella, Water, and optical glass (⇧⌘M)",
+        )));
+        doc.addSubview(&realistic_materials_check);
+        toggle_actions.push(mat_action);
+
+        y += 24.0;
         let cb_banner = Rc::clone(&on_action);
         let (show_lens_banner_check, banner_action) = make_checkbox(
             mtm,
@@ -846,33 +877,88 @@ impl InspectorPanel {
         advanced_container.addSubview(&exotic_lbl);
         ay += 19.0;
 
-        let cb_exotic = Rc::clone(&on_action);
-        let (exotic_seg, exotic_action) = make_segmented_labels(
+        let cb_exotic1 = Rc::clone(&on_action);
+        let (exotic_seg_row1, exotic_action1) = make_segmented_labels(
             mtm,
             CGRect::new(CGPoint::new(SIDEBAR_PAD_X, ay), CGSize::new(inner_w, 24.0)),
-            &["Einstein", "Hyper 35", "Veselago", "Singulux"],
+            &["Einstein", "Kerr BH", "RN BH"],
             NSControlSize::Small,
             &font_ui(10.5, weight_medium()),
             move |idx| {
                 if let Some(&id) = EXOTIC_LAB_IDS.get(idx as usize) {
-                    cb_exotic(UiAction::SelectLens(Some(id.to_string())));
+                    cb_exotic1(UiAction::SelectLens(Some(id.to_string())));
                 }
             },
         );
         for (i, tip) in [
-            "Einstein Gravitational 50mm f/1.4 · Open-Air Gravity Well",
-            "Hypercentric Pericentric 35mm f/2.0 · Inverted Perspective",
-            "Veselago Metamaterial 50mm f/1.0 · Negative Index (n = -1.5)",
-            "Singulux 50mm f/2.8 APO-GR · 0 Glass · 16 Black Holes",
+            "Einstein Gravitational 50mm f/1.4 · Schwarzschild Black Hole",
+            "Kerr Spinning Black Hole 50mm f/1.4 · Frame-Dragging & D-Shadow (a* = +0.95)",
+            "Reissner-Nordström Charged BH 50mm f/1.4 · Electrostatic Metric (q = 0.92)",
         ]
         .iter()
         .enumerate()
         {
-            exotic_seg.setToolTip_forSegment(Some(&NSString::from_str(tip)), i as isize);
+            exotic_seg_row1.setToolTip_forSegment(Some(&NSString::from_str(tip)), i as isize);
         }
-        exotic_seg.setSelectedSegment(-1);
-        advanced_container.addSubview(&exotic_seg);
-        seg_actions.push(exotic_action);
+        exotic_seg_row1.setSelectedSegment(-1);
+        advanced_container.addSubview(&exotic_seg_row1);
+        seg_actions.push(exotic_action1);
+        ay += 28.0;
+
+        let cb_exotic2 = Rc::clone(&on_action);
+        let (exotic_seg_row2, exotic_action2) = make_segmented_labels(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X, ay), CGSize::new(inner_w, 24.0)),
+            &["Singulux", "Ergolux", "Coulomblux"],
+            NSControlSize::Small,
+            &font_ui(10.5, weight_medium()),
+            move |idx| {
+                if let Some(&id) = EXOTIC_LAB_IDS.get((idx + 3) as usize) {
+                    cb_exotic2(UiAction::SelectLens(Some(id.to_string())));
+                }
+            },
+        );
+        for (i, tip) in [
+            "Singulux 50mm f/2.8 APO-GR · 0 Glass · 40 Schwarzschild Black Holes",
+            "Ergolux 50mm f/2.4 APO-Kerr · 0 Glass · 40 Spinning Kerr Black Holes (a* = +0.98)",
+            "Coulomblux 50mm f/2.0 APO-RN · 0 Glass · 28 Charged Reissner-Nordström BHs (q = 0.98)",
+        ]
+        .iter()
+        .enumerate()
+        {
+            exotic_seg_row2.setToolTip_forSegment(Some(&NSString::from_str(tip)), i as isize);
+        }
+        exotic_seg_row2.setSelectedSegment(-1);
+        advanced_container.addSubview(&exotic_seg_row2);
+        seg_actions.push(exotic_action2);
+        ay += 28.0;
+
+        let cb_exotic3 = Rc::clone(&on_action);
+        let (exotic_seg_row3, exotic_action3) = make_segmented_labels(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X, ay), CGSize::new(inner_w, 24.0)),
+            &["Fromagelux", "Hyper 35", "Veselago"],
+            NSControlSize::Small,
+            &font_ui(10.5, weight_medium()),
+            move |idx| {
+                if let Some(&id) = EXOTIC_LAB_IDS.get((idx + 6) as usize) {
+                    cb_exotic3(UiAction::SelectLens(Some(id.to_string())));
+                }
+            },
+        );
+        for (i, tip) in [
+            "Fromagelux 85mm f/4.0 ASPH · 4-Element Pure Cheese (3 Cheddar + 1 Mozzarella)",
+            "Hypercentric Pericentric 35mm f/2.0 · Inverted Perspective",
+            "Veselago Metamaterial 50mm f/1.0 · Negative Index (n = -1.5)",
+        ]
+        .iter()
+        .enumerate()
+        {
+            exotic_seg_row3.setToolTip_forSegment(Some(&NSString::from_str(tip)), i as isize);
+        }
+        exotic_seg_row3.setSelectedSegment(-1);
+        advanced_container.addSubview(&exotic_seg_row3);
+        seg_actions.push(exotic_action3);
         ay += 30.0;
 
         let custom_lens_ids = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -1314,6 +1400,7 @@ impl InspectorPanel {
             sl_micro_contrast,
             sl_exposure,
             tonemap_seg,
+            realistic_materials_check,
             show_lens_banner_check,
             depth_backend_label,
             depth_tier_seg,
@@ -1325,7 +1412,9 @@ impl InspectorPanel {
             rerun_depth_btn,
             selected_tier_for_dl,
             advanced_container,
-            exotic_seg,
+            exotic_seg_row1,
+            exotic_seg_row2,
+            exotic_seg_row3,
             custom_lens_popup,
             custom_lens_ids,
             last_custom_lenses: RefCell::new(Vec::new()),
@@ -1410,6 +1499,10 @@ impl InspectorPanel {
                 self.tonemap_seg.setSelectedSegment(idx);
             }
         }
+        let mat_state = if snap.realistic_materials { NSControlStateValueOn } else { NSControlStateValueOff };
+        if self.realistic_materials_check.state() != mat_state {
+            self.realistic_materials_check.setState(mat_state);
+        }
         let banner_state = if snap.show_lens_banner { NSControlStateValueOn } else { NSControlStateValueOff };
         if self.show_lens_banner_check.state() != banner_state {
             self.show_lens_banner_check.setState(banner_state);
@@ -1486,15 +1579,20 @@ impl InspectorPanel {
         let active_lens = snap.active_lens.as_ref();
         let has_lens = active_lens.is_some();
 
-        // Exotic Lab presets segmented selection
-        let exotic_idx = snap
-            .selected_lens_id
-            .as_deref()
-            .and_then(|id| EXOTIC_LAB_IDS.iter().position(|&eid| eid == id))
-            .map(|i| i as isize)
-            .unwrap_or(-1);
-        if self.exotic_seg.selectedSegment() != exotic_idx {
-            self.exotic_seg.setSelectedSegment(exotic_idx);
+        // Exotic Lab presets 3×3 segmented selection
+        let exotic_pos =
+            snap.selected_lens_id.as_deref().and_then(|id| EXOTIC_LAB_IDS.iter().position(|&eid| eid == id));
+        let row1_idx = exotic_pos.filter(|&i| i < 3).map(|i| i as isize).unwrap_or(-1);
+        let row2_idx = exotic_pos.filter(|&i| (3..6).contains(&i)).map(|i| (i - 3) as isize).unwrap_or(-1);
+        let row3_idx = exotic_pos.filter(|&i| i >= 6).map(|i| (i - 6) as isize).unwrap_or(-1);
+        if self.exotic_seg_row1.selectedSegment() != row1_idx {
+            self.exotic_seg_row1.setSelectedSegment(row1_idx);
+        }
+        if self.exotic_seg_row2.selectedSegment() != row2_idx {
+            self.exotic_seg_row2.setSelectedSegment(row2_idx);
+        }
+        if self.exotic_seg_row3.selectedSegment() != row3_idx {
+            self.exotic_seg_row3.setSelectedSegment(row3_idx);
         }
 
         // Dynamic Custom Lenses popup
@@ -1722,11 +1820,8 @@ fn make_live_slider_at(
 /// Formats `(compact_caption, detailed_tooltip)` for the mini optics bench card caption,
 /// pairing optical formula counts with live physical or relativistic mass estimation.
 pub fn format_bench_spec_caption(lens: &LensPrescription) -> (String, String) {
-    let grav_count = lens
-        .surfaces
-        .iter()
-        .filter(|s| matches!(s.kind, SurfaceKind::Field(f) if f.kind == FieldKind::GravitationalWell))
-        .count();
+    let grav_count =
+        lens.surfaces.iter().filter(|s| matches!(s.kind, SurfaceKind::Field(f) if f.kind.is_black_hole())).count();
     let field_count = lens.surfaces.iter().filter(|s| matches!(s.kind, SurfaceKind::Field(_))).count();
 
     let base_formula_short = if lens.elements == 0 && grav_count > 0 {
@@ -1778,14 +1873,21 @@ const fn tier_size_str(variant: DepthModelVariant) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use eriscamera_optics::{einstein_grav_50, find_lens, schwarzschild_quad_50, zeiss_planar_50};
+    use eriscamera_optics::{
+        einstein_grav_50, find_lens, kerr_spin_50, reissner_charged_50, schwarzschild_quad_50, zeiss_planar_50,
+    };
 
     use super::*;
 
     #[test]
-    fn exotic_lab_ids_cover_all_four_catalog_presets() {
-        assert_eq!(EXOTIC_LAB_IDS.len(), 4);
+    fn exotic_lab_ids_cover_all_nine_catalog_presets() {
+        assert_eq!(EXOTIC_LAB_IDS.len(), 9);
+        assert_eq!(EXOTIC_LAB_IDS[1], "kerr-spin-50");
+        assert_eq!(EXOTIC_LAB_IDS[2], "reissner-charged-50");
         assert_eq!(EXOTIC_LAB_IDS[3], "singulux-50");
+        assert_eq!(EXOTIC_LAB_IDS[4], "ergolux-50");
+        assert_eq!(EXOTIC_LAB_IDS[5], "coulomblux-50");
+        assert_eq!(EXOTIC_LAB_IDS[6], "fromagelux-85");
         for id in EXOTIC_LAB_IDS {
             assert!(find_lens(id).is_some(), "exotic preset {id} missing from optics catalog");
         }
@@ -1803,9 +1905,17 @@ mod tests {
         assert!(ein_cap.contains("kg"), "ein_cap={ein_cap}");
         assert!(ein_tip.contains("BH"), "ein_tip={ein_tip}");
 
+        let (kerr_cap, kerr_tip) = format_bench_spec_caption(&kerr_spin_50());
+        assert!(kerr_cap.contains("a*=+0.95"), "kerr_cap={kerr_cap}");
+        assert!(kerr_tip.contains("J="), "kerr_tip={kerr_tip}");
+
+        let (rn_cap, rn_tip) = format_bench_spec_caption(&reissner_charged_50());
+        assert!(rn_cap.contains("q=0.92"), "rn_cap={rn_cap}");
+        assert!(rn_tip.contains("Q="), "rn_tip={rn_tip}");
+
         let (bh_cap, bh_tip) = format_bench_spec_caption(&schwarzschild_quad_50());
-        assert!(bh_cap.contains("0E · 16 BHs"), "bh_cap={bh_cap}");
+        assert!(bh_cap.contains("0E · 40 BHs"), "bh_cap={bh_cap}");
         assert!(bh_cap.contains("kg"), "bh_cap={bh_cap}");
-        assert!(bh_tip.contains("16 BHs") && bh_tip.contains("0 g glass"), "bh_tip={bh_tip}");
+        assert!(bh_tip.contains("40 BHs") && bh_tip.contains("0 g glass"), "bh_tip={bh_tip}");
     }
 }

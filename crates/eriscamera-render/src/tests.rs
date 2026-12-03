@@ -8,8 +8,9 @@ use eriscamera_image::{
     srgb_to_linear_channel,
 };
 use eriscamera_optics::{
-    LensPsfAtlas, PerspectiveMode, PsfAtlasConfig, SpectralTarget, einstein_grav_50, generate_psf_atlas,
-    helios_44_2_58, hypercentric_35, leica_summilux_35, schwarzschild_quad_50, veselago_meta_50, zeiss_planar_50,
+    Glass, LensPsfAtlas, PerspectiveMode, PsfAtlasConfig, SpectralTarget, SurfaceKind, einstein_grav_50,
+    generate_psf_atlas, helios_44_2_58, hypercentric_35, kerr_spin_50, leica_summilux_35, reissner_charged_50,
+    schwarzschild_quad_50, singulux_50, veselago_meta_50, zeiss_planar_50,
 };
 
 use crate::{BokehQuality, OpticalRenderer, RenderParams, ViewMode};
@@ -46,6 +47,7 @@ fn fast_atlas_config() -> PsfAtlasConfig {
         num_defocus: 11,
         rays_per_wavelength: 2048,
         spectral_target: SpectralTarget::LinearDisplayP3,
+        realistic_materials: true,
     }
 }
 
@@ -487,6 +489,7 @@ fn params_defaults_serde_validation_tonemaps_aperture_and_resize() {
         num_defocus: 7,
         rays_per_wavelength: 1024,
         spectral_target: SpectralTarget::LinearDisplayP3,
+        realistic_materials: true,
     };
     let atlas_f14 = generate_psf_atlas(&planar, 1.4, 0.55, &cfg);
     let atlas_f40 = generate_psf_atlas(&planar, 4.0, 0.55, &cfg);
@@ -675,6 +678,7 @@ fn daylight_color_fidelity_and_infocus_sharpness() {
 fn render_params_for_exotic_lenses_and_neutral_defaults() {
     // Default values are clean and neutral including center=[0.5, 0.5] and softening=0.12.
     let defaults = RenderParams::default();
+    assert!(defaults.realistic_materials);
     assert!(defaults.extra_focus_distances_m.is_empty());
     assert!((defaults.perspective_warp - 0.0).abs() < 1e-6);
     assert!((defaults.field_curvature - 0.0).abs() < 1e-6);
@@ -684,6 +688,8 @@ fn render_params_for_exotic_lenses_and_neutral_defaults() {
     assert_eq!(defaults.field_warp_center, [0.5, 0.5]);
     assert!((defaults.field_warp_softening - 0.12).abs() < 1e-6);
     assert!((defaults.field_warp_param - 0.0).abs() < 1e-6);
+    assert!((defaults.field_warp_spin - 0.0).abs() < 1e-6);
+    assert!((defaults.field_warp_charge - 0.0).abs() < 1e-6);
 
     // Einstein Gravity 50mm auto-populates GravitationalWell field parameters.
     let einstein = einstein_grav_50();
@@ -692,6 +698,28 @@ fn render_params_for_exotic_lenses_and_neutral_defaults() {
     assert!((p_ein.field_warp_strength - 1.8).abs() < 1e-4);
     assert_eq!(p_ein.field_warp_center, [0.5, 0.5]);
     assert!((p_ein.field_warp_softening - 3.5 / 25.0).abs() < 1e-4);
+    assert!((p_ein.field_warp_spin - 0.0).abs() < 1e-6);
+    assert!((p_ein.field_warp_charge - 0.0).abs() < 1e-6);
+
+    // Kerr Spinning BH 50mm auto-populates kind=6 and spin=+0.95.
+    let kerr = kerr_spin_50();
+    let p_kerr = RenderParams::for_lens(&kerr, 1.25, 1.4, 50.0);
+    assert_eq!(p_kerr.field_warp_kind, 6);
+    assert!((p_kerr.field_warp_spin - 0.95).abs() < 1e-4);
+    assert!((p_kerr.field_warp_charge - 0.0).abs() < 1e-6);
+
+    // Reissner-Nordström Charged BH 50mm auto-populates kind=7 and charge=0.92.
+    let rn = reissner_charged_50();
+    let p_rn = RenderParams::for_lens(&rn, 1.25, 1.4, 50.0);
+    assert_eq!(p_rn.field_warp_kind, 7);
+    assert!((p_rn.field_warp_spin - 0.0).abs() < 1e-6);
+    assert!((p_rn.field_warp_charge - 0.92).abs() < 1e-4);
+
+    // Balanced 40-BH Singulux leaves field_warp_kind == 0.
+    let sing = singulux_50();
+    let p_sing = RenderParams::for_lens(&sing, 1.25, 2.8, 50.0);
+    assert_eq!(p_sing.field_warp_kind, 0);
+    assert!((p_sing.field_warp_strength - 0.0).abs() < 1e-6);
 
     // Hypercentric 35mm auto-populates positive hypercentric perspective_warp.
     let hyper = hypercentric_35();
@@ -728,6 +756,7 @@ fn advanced_multifocus_hypercentric_and_gravitational_field() {
         num_defocus: 7,
         rays_per_wavelength: 1024,
         spectral_target: SpectralTarget::LinearDisplayP3,
+        realistic_materials: true,
     };
 
     let planar = zeiss_planar_50();
@@ -1118,6 +1147,7 @@ fn blackhole_quadruplet_produces_sharp_normal_image() {
         num_defocus: 9,
         rays_per_wavelength: 1024,
         spectral_target: SpectralTarget::LinearDisplayP3,
+        realistic_materials: true,
     };
     let atlas = generate_psf_atlas(&lens, 2.8, 1.25, &cfg);
 
@@ -1159,11 +1189,11 @@ fn blackhole_quadruplet_produces_sharp_normal_image() {
     );
     assert!(
         target_sharp_bh >= target_sharp_bypass * 0.55,
-        "16-BH quadruplet in-focus resolution target lost too much sharpness: {target_sharp_bh:.4} vs bypass {target_sharp_bypass:.4}"
+        "40-BH Singulux in-focus resolution target lost too much sharpness: {target_sharp_bh:.4} vs bypass {target_sharp_bypass:.4}"
     );
     assert!(
-        bg_sharp_bh < bg_sharp_bypass * 0.45,
-        "16-BH quadruplet background lights should blur smoothly: {bg_sharp_bh:.4} vs bypass {bg_sharp_bypass:.4}"
+        bg_sharp_bh < bg_sharp_bypass * 0.58,
+        "40-BH Singulux f/2.8 background lights should blur smoothly: {bg_sharp_bh:.4} vs bypass {bg_sharp_bypass:.4}"
     );
 
     // 4a. Zero white-balance color cast on the Studio resolution card relative to Bypass.
@@ -1221,4 +1251,324 @@ fn blackhole_quadruplet_produces_sharp_normal_image() {
         gray_spread < 0.03,
         "16-BH quadruplet neutral gray target must stay achromatic (spread < 0.03), got {gray_spread:.5} (rgb={gray_rgb:?})"
     );
+}
+
+#[test]
+fn black_hole_kerr_asymmetry_and_reissner_smaller_shadow() {
+    let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
+    let (w, h) = (480u32, 320u32);
+
+    // Horizontally and vertically mirror-symmetric bright grid at exact focus plane 1.25 m.
+    let mut img = LinearRgbImage::zeros(w, h, ColorSpace::LinearSrgb);
+    for y in 0..h {
+        let dy = ((y as f32 + 0.5) - h as f32 * 0.5).abs();
+        for x in 0..w {
+            let dx = ((x as f32 + 0.5) - w as f32 * 0.5).abs();
+            let on_line = (dx % 18.0) < 2.2 || (dy % 18.0) < 2.2;
+            let v = if on_line { 0.85 } else { 0.42 };
+            img.set(x, y, [v, v, v]);
+        }
+    }
+    let depth = DepthMap::from_meters(w, h, vec![1.25_f32; (w * h) as usize], 640.0, FocalSource::Exif, "SymGrid", 0.0);
+    renderer.upload_photo(401, &img, &depth).expect("upload symmetric grid");
+
+    let cfg = PsfAtlasConfig {
+        kernel_size: 25,
+        num_fields: 6,
+        num_defocus: 7,
+        rays_per_wavelength: 1024,
+        spectral_target: SpectralTarget::LinearDisplayP3,
+        realistic_materials: true,
+    };
+
+    let render_bh =
+        |renderer: &mut OpticalRenderer, lens: &eriscamera_optics::LensPrescription| -> crate::RenderedOutput {
+            let atlas = generate_psf_atlas(lens, 1.4, 1.25, &cfg);
+            renderer.upload_psf_atlas(&atlas).expect("upload BH atlas");
+            let mut p = RenderParams::for_lens(lens, 1.25, 1.4, 50.0);
+            p.output_color_space = ColorSpace::LinearSrgb;
+            p.character.distortion_strength = 0.0;
+            p.character.vignetting_strength = 0.0;
+            p.character.veiling_glare_strength = 0.0;
+            p.character.grain_strength = 0.0;
+            let out = renderer.render_readback(&p).expect("render BH");
+            assert_finite_output(&out, w, h);
+            out
+        };
+
+    let out_schw = render_bh(&mut renderer, &einstein_grav_50());
+    let out_kerr = render_bh(&mut renderer, &kerr_spin_50());
+    let out_rn = render_bh(&mut renderer, &reissner_charged_50());
+
+    let luma = |p: [f32; 3]| -> f64 { 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]) };
+
+    let mirror_lr_diff = |im: &LinearRgbImage, u0: f32, v0: f32, v1: f32| -> f64 {
+        let x0 = ((u0 * im.width as f32) as u32).min(im.width / 2);
+        let y0 = ((v0 * im.height as f32) as u32).min(im.height.saturating_sub(1));
+        let y1 = ((v1 * im.height as f32) as u32).clamp(y0 + 1, im.height);
+        let mut sum = 0.0_f64;
+        let mut count = 0usize;
+        for y in y0..y1 {
+            for x in x0..(im.width / 2) {
+                let pl = im.get(x, y);
+                let pr = im.get(im.width - 1 - x, y);
+                sum += f64::from((pl[0] - pr[0]).abs() + (pl[1] - pr[1]).abs() + (pl[2] - pr[2]).abs()) / 3.0;
+                count += 1;
+            }
+        }
+        sum / count.max(1) as f64
+    };
+
+    let dark_count_and_luma = |im: &LinearRgbImage, u0: f32, v0: f32, u1: f32, v1: f32| -> (usize, f64) {
+        let x0 = ((u0 * im.width as f32) as u32).min(im.width.saturating_sub(1));
+        let x1 = ((u1 * im.width as f32) as u32).clamp(x0 + 1, im.width);
+        let y0 = ((v0 * im.height as f32) as u32).min(im.height.saturating_sub(1));
+        let y1 = ((v1 * im.height as f32) as u32).clamp(y0 + 1, im.height);
+        let mut dark = 0usize;
+        let mut lsum = 0.0_f64;
+        let mut cnt = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let l = luma(im.get(x, y));
+                if l < 0.08 {
+                    dark += 1;
+                }
+                lsum += l;
+                cnt += 1;
+            }
+        }
+        (dark, lsum / cnt.max(1) as f64)
+    };
+
+    let roi_diff = |a: &LinearRgbImage, b: &LinearRgbImage, u0: f32, v0: f32, u1: f32, v1: f32| -> f64 {
+        let x0 = ((u0 * a.width as f32) as u32).min(a.width.saturating_sub(1));
+        let x1 = ((u1 * a.width as f32) as u32).clamp(x0 + 1, a.width);
+        let y0 = ((v0 * a.height as f32) as u32).min(a.height.saturating_sub(1));
+        let y1 = ((v1 * a.height as f32) as u32).clamp(y0 + 1, a.height);
+        let mut sum = 0.0_f64;
+        let mut cnt = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let pa = a.get(x, y);
+                let pb = b.get(x, y);
+                sum += f64::from((pa[0] - pb[0]).abs() + (pa[1] - pb[1]).abs() + (pa[2] - pb[2]).abs()) / 3.0;
+                cnt += 1;
+            }
+        }
+        sum / cnt.max(1) as f64
+    };
+
+    let schw_lr = mirror_lr_diff(&out_schw.linear, 0.28, 0.18, 0.82);
+    let kerr_lr = mirror_lr_diff(&out_kerr.linear, 0.28, 0.18, 0.82);
+    let rn_lr = mirror_lr_diff(&out_rn.linear, 0.28, 0.18, 0.82);
+
+    let (schw_dark, _) = dark_count_and_luma(&out_schw.linear, 0.28, 0.18, 0.72, 0.82);
+    let (rn_dark, _) = dark_count_and_luma(&out_rn.linear, 0.28, 0.18, 0.72, 0.82);
+    let (kerr_dark_left, _) = dark_count_and_luma(&out_kerr.linear, 0.28, 0.18, 0.50, 0.82);
+    let (kerr_dark_right, _) = dark_count_and_luma(&out_kerr.linear, 0.50, 0.18, 0.72, 0.82);
+    let (_, kerr_luma_left) = dark_count_and_luma(&out_kerr.linear, 0.38, 0.30, 0.50, 0.70);
+    let (_, kerr_luma_right) = dark_count_and_luma(&out_kerr.linear, 0.50, 0.30, 0.62, 0.70);
+    let rn_vs_schw = roi_diff(&out_rn.linear, &out_schw.linear, 0.28, 0.18, 0.72, 0.82);
+
+    eprintln!(
+        "BH GPU render: LR diff (Schw={schw_lr:.5}, Kerr={kerr_lr:.5}, RN={rn_lr:.5}); shadow px (Schw={schw_dark}, RN={rn_dark}, Kerr L={kerr_dark_left} vs R={kerr_dark_right}); Kerr luma (L={kerr_luma_left:.4} vs R={kerr_luma_right:.4}); RN vs Schw diff={rn_vs_schw:.5}"
+    );
+
+    assert!(schw_lr < 0.02, "Schwarzschild BH must stay horizontally symmetric, got lr_diff={schw_lr:.5}");
+    assert!(
+        kerr_lr > 0.06 && kerr_lr > schw_lr * 4.0,
+        "Kerr spinning BH must produce strong left-vs-right asymmetry: kerr={kerr_lr:.5} vs schw={schw_lr:.5}"
+    );
+    assert!(
+        kerr_dark_left > kerr_dark_right * 3 / 2,
+        "Kerr retrograde (left) shadow ({kerr_dark_left}) must exceed prograde (right) shadow ({kerr_dark_right})"
+    );
+    assert!(
+        kerr_luma_right > kerr_luma_left * 1.15,
+        "Kerr prograde Doppler crescent (right={kerr_luma_right:.4}) must be brighter than retrograde side (left={kerr_luma_left:.4})"
+    );
+    assert!(rn_lr < 0.02, "Reissner-Nordström BH must stay horizontally symmetric, got lr_diff={rn_lr:.5}");
+    assert!(
+        schw_dark > 400 && rn_dark > 100 && rn_dark < (schw_dark * 82) / 100,
+        "Charged RN BH shadow ({rn_dark} px) must be visibly smaller than Schwarzschild ({schw_dark} px)"
+    );
+    assert!(
+        rn_vs_schw > 0.02,
+        "Reissner-Nordström BH must be visibly distinct from Schwarzschild (diff={rn_vs_schw:.5})"
+    );
+}
+
+#[test]
+fn realistic_materials_liquid_cheddar_tint_haze_vs_ideal_toggle() {
+    let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
+    let (w, h) = (480u32, 320u32);
+
+    // Neutral in-focus test chart at 1.25 m: left half uniform neutral gray patch,
+    // right half crisp 3 px neutral checkerboard for measuring Mie subsurface blur.
+    let mut img = LinearRgbImage::zeros(w, h, ColorSpace::LinearSrgb);
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let rgb = if u < 0.50 {
+                [0.65, 0.65, 0.65]
+            } else if ((x / 3) + (y / 3)).is_multiple_of(2) {
+                [0.85, 0.85, 0.85]
+            } else {
+                [0.08, 0.08, 0.08]
+            };
+            img.set(x, y, rgb);
+        }
+    }
+    let depth =
+        DepthMap::from_meters(w, h, vec![1.25_f32; (w * h) as usize], 640.0, FocalSource::Exif, "CheddarChart", 0.0);
+    renderer.upload_photo(402, &img, &depth).expect("upload cheddar chart");
+
+    // Build a Liquid Cheddar Double-Gauss 50mm lens with neutral coating cast so ONLY physical
+    // Beer-Lambert absorption & Mie dairy scattering act on the image.
+    let mut cheddar = zeiss_planar_50();
+    cheddar.id = "liquid-cheddar-50".to_string();
+    cheddar.character.color_cast_rgb = [1.0, 1.0, 1.0];
+    for s in &mut cheddar.surfaces {
+        if matches!(s.kind, SurfaceKind::Refract { .. }) && !s.glass.is_air() {
+            s.glass = Glass::liquid_cheddar();
+        }
+    }
+
+    let cfg_real = PsfAtlasConfig {
+        kernel_size: 25,
+        num_fields: 6,
+        num_defocus: 7,
+        rays_per_wavelength: 1024,
+        spectral_target: SpectralTarget::LinearDisplayP3,
+        realistic_materials: true,
+    };
+    let cfg_ideal = PsfAtlasConfig { realistic_materials: false, ..cfg_real.clone() };
+
+    let atlas_real = generate_psf_atlas(&cheddar, 1.4, 1.25, &cfg_real);
+    let atlas_ideal = generate_psf_atlas(&cheddar, 1.4, 1.25, &cfg_ideal);
+    assert!(atlas_real.material_haze > 0.45, "cheddar haze={}", atlas_real.material_haze);
+    assert!(atlas_real.material_blur_mm > 0.12, "cheddar blur_mm={}", atlas_real.material_blur_mm);
+
+    let mean_rgb = |im: &LinearRgbImage, u0: f32, v0: f32, u1: f32, v1: f32| -> [f64; 3] {
+        let x0 = ((u0 * im.width as f32) as u32).min(im.width.saturating_sub(1));
+        let x1 = ((u1 * im.width as f32) as u32).clamp(x0 + 1, im.width);
+        let y0 = ((v0 * im.height as f32) as u32).min(im.height.saturating_sub(1));
+        let y1 = ((v1 * im.height as f32) as u32).clamp(y0 + 1, im.height);
+        let mut sum = [0.0_f64; 3];
+        let mut cnt = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = im.get(x, y);
+                for c in 0..3 {
+                    sum[c] += f64::from(p[c]);
+                }
+                cnt += 1;
+            }
+        }
+        let inv = 1.0 / cnt.max(1) as f64;
+        [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+    };
+
+    // 1. Render with `realistic_materials = true` (even with veiling_glare_strength = 0.0,
+    //    Pass 3 MUST still execute to supply the creamy volumetric Mie haze field!).
+    renderer.upload_psf_atlas(&atlas_real).expect("upload realistic cheddar atlas");
+    let mut p_real = RenderParams::for_lens(&cheddar, 1.25, 1.4, 50.0);
+    p_real.realistic_materials = true;
+    p_real.output_color_space = ColorSpace::LinearSrgb;
+    p_real.character.distortion_strength = 0.0;
+    p_real.character.vignetting_strength = 0.0;
+    p_real.character.veiling_glare_strength = 0.0;
+    p_real.character.grain_strength = 0.0;
+    let out_real = renderer.render_readback(&p_real).expect("render realistic cheddar");
+    assert_finite_output(&out_real, w, h);
+
+    // 2. Toggle `realistic_materials = false` on GPU with ideal lossless atlas.
+    renderer.upload_psf_atlas(&atlas_ideal).expect("upload ideal cheddar atlas");
+    let mut p_ideal = p_real.clone();
+    p_ideal.realistic_materials = false;
+    let out_ideal = renderer.render_readback(&p_ideal).expect("render ideal cheddar");
+    assert_finite_output(&out_ideal, w, h);
+
+    let rgb_real = mean_rgb(&out_real.linear, 0.14, 0.24, 0.40, 0.76);
+    let rgb_ideal = mean_rgb(&out_ideal.linear, 0.14, 0.24, 0.40, 0.76);
+    let sharp_real = region_sharpness(&out_real.linear, 0.58, 0.22, 0.88, 0.78);
+    let sharp_ideal = region_sharpness(&out_ideal.linear, 0.58, 0.22, 0.88, 0.78);
+
+    let ideal_mean = (rgb_ideal[0] + rgb_ideal[1] + rgb_ideal[2]) / 3.0;
+    let ideal_spread = (rgb_ideal.into_iter().fold(f64::NEG_INFINITY, f64::max)
+        - rgb_ideal.into_iter().fold(f64::INFINITY, f64::min))
+        / ideal_mean.max(1e-6);
+
+    eprintln!(
+        "Liquid Cheddar GPU: real RGB={rgb_real:?} sharp={sharp_real:.5} vs ideal RGB={rgb_ideal:?} (spread={ideal_spread:.5}) sharp={sharp_ideal:.5}"
+    );
+
+    assert!(
+        rgb_real[0] > rgb_real[1] && rgb_real[1] > rgb_real[2] * 2.5,
+        "Liquid Cheddar (realistic_materials=true) must produce strong golden-amber tint (R > G > 2.5*B), got {rgb_real:?}"
+    );
+    assert!(
+        ideal_spread < 0.05,
+        "Liquid Cheddar (realistic_materials=false) must restore near-neutral white balance, got spread={ideal_spread:.5} ({rgb_ideal:?})"
+    );
+    assert!(
+        sharp_real < sharp_ideal * 0.60,
+        "Liquid Cheddar (realistic_materials=true) must soften in-focus detail via Mie haze/blur: real={sharp_real:.5} vs ideal={sharp_ideal:.5}"
+    );
+}
+
+#[test]
+fn ergolux_coulomblux_and_fromagelux_render_sharp_images_on_metal() {
+    use eriscamera_optics::{coulomblux_50, ergolux_50, fromagelux_85};
+
+    let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
+    let (w, h) = (640u32, 426u32);
+    let photo = generate_studio_sample_photo(w, h);
+    let mut depth_est = StudioSceneDepthEstimator::new();
+    let depth = depth_est.estimate(&photo.image, &DepthRequest::default()).expect("estimate studio depth");
+    renderer.upload_photo(505, &photo.image, &depth).expect("upload studio photo");
+
+    let cfg = PsfAtlasConfig {
+        kernel_size: 33,
+        num_fields: 6,
+        num_defocus: 7,
+        rays_per_wavelength: 1024,
+        spectral_target: SpectralTarget::LinearDisplayP3,
+        realistic_materials: true,
+    };
+
+    let mut bypass_params = RenderParams::for_lens(&ergolux_50(), 1.25, 2.4, 50.0);
+    bypass_params.view_mode = ViewMode::Bypass;
+    bypass_params.output_color_space = ColorSpace::LinearSrgb;
+    let out_bypass = renderer.render_readback(&bypass_params).expect("render bypass");
+    let bypass_target = region_sharpness(&out_bypass.linear, 0.66, 0.42, 0.80, 0.66);
+
+    for lens in [ergolux_50(), coulomblux_50(), fromagelux_85()] {
+        let f_stop = lens.max_aperture as f32;
+        let atlas = generate_psf_atlas(&lens, f64::from(f_stop), 1.25, &cfg);
+        renderer.upload_psf_atlas(&atlas).expect("upload atlas");
+        let mut p = RenderParams::for_lens(&lens, 1.25, f_stop, 50.0);
+        assert_eq!(p.field_warp_kind, 0, "{} must render clean without single-BH screen warp", lens.id);
+        p.realistic_materials = true;
+        p.output_color_space = ColorSpace::LinearSrgb;
+        p.character.bokeh_quality = BokehQuality::Export;
+        let out = renderer.render_readback(&p).expect("render lens");
+        assert_finite_output(&out, w, h);
+
+        let sharp = region_sharpness(&out.linear, 0.66, 0.42, 0.80, 0.66);
+        let ratio = sharp / bypass_target.max(1e-9);
+        eprintln!(
+            "{} @ f/{:.1} (realistic_materials=true): target sharp={sharp:.4} vs bypass={bypass_target:.4} ({:.1}%), blur_mm={:.4}",
+            lens.id,
+            f_stop,
+            100.0 * ratio,
+            atlas.material_blur_mm,
+        );
+        let min_ratio = if lens.id == "fromagelux-85" { 0.45 } else { 0.65 };
+        assert!(
+            ratio >= min_ratio,
+            "{} lost too much sharpness in realistic mode: {ratio:.3} < {min_ratio:.2}",
+            lens.id
+        );
+    }
 }

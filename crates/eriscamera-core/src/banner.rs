@@ -12,8 +12,7 @@
 
 use eriscamera_image::{ColorSpace, LinearRgbImage, linear_srgb_to_linear_p3, srgb_to_linear_channel};
 use eriscamera_optics::{
-    FieldKind, LensPrescription, SurfaceKind, estimate_lens_mass, render_lens_3d_iso_rgba,
-    render_mini_optics_card_rgba_with_bg,
+    LensPrescription, SurfaceKind, estimate_lens_mass, render_lens_3d_iso_rgba, render_mini_optics_card_rgba_with_bg,
 };
 use rayon::prelude::*;
 
@@ -57,17 +56,37 @@ impl BannerSpec {
         let f_str = if f_stop < 1.0 { format!("f/{f_stop:.2}") } else { format!("f/{f_stop:.1}") };
         let fl_str = format!("{:.0}mm", lens.nominal_focal_mm);
 
-        let grav_count = lens
-            .surfaces
-            .iter()
-            .filter(|s| matches!(s.kind, SurfaceKind::Field(f) if f.kind == FieldKind::GravitationalWell))
-            .count();
+        let bh_count =
+            lens.surfaces.iter().filter(|s| matches!(s.kind, SurfaceKind::Field(f) if f.kind.is_black_hole())).count();
         let field_count = lens.surfaces.iter().filter(|s| matches!(s.kind, SurfaceKind::Field(_))).count();
+        let mass = estimate_lens_mass(lens);
 
-        let construction = if lens.elements == 0 && grav_count > 0 {
-            if grav_count == 1 { "1 Black Hole".to_string() } else { format!("{grav_count} Black Holes") }
+        let bh_tag = if bh_count > 0 {
+            let has_spin = mass.max_spin_dimensionless.abs() > 1e-3;
+            let has_charge = mass.max_charge_dimensionless > 1e-3;
+            if has_spin && has_charge {
+                Some(format!("KN a*={:+.2} q={:.2}", mass.max_spin_dimensionless, mass.max_charge_dimensionless))
+            } else if has_spin {
+                Some(format!("Kerr a*={:+.2}", mass.max_spin_dimensionless))
+            } else if has_charge {
+                Some(format!("RN q={:.2}", mass.max_charge_dimensionless))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let construction = if lens.elements == 0 && bh_count > 0 {
+            let base = if bh_count == 1 { "1 Black Hole".to_string() } else { format!("{bh_count} Black Holes") };
+            match &bh_tag {
+                Some(tag) => format!("{base} · {tag}"),
+                None => base,
+            }
         } else if lens.elements == 0 && field_count > 0 {
             if field_count == 1 { "1 Optical Field".to_string() } else { format!("{field_count} Optical Fields") }
+        } else if let Some(tag) = &bh_tag {
+            format!("{}E/{}G · {tag}", lens.elements, lens.groups)
         } else if field_count > 0 {
             format!("{}E/{}G · {}F", lens.elements, lens.groups, field_count)
         } else {
@@ -80,7 +99,12 @@ impl BannerSpec {
             format!("Focus {focus_distance_m:.2} m")
         };
 
-        let weight_str = estimate_lens_mass(lens).format_compact();
+        let weight_compact = mass.format_compact();
+        let weight_str = if bh_tag.is_some() {
+            weight_compact.split(" · ").next().unwrap_or(&weight_compact)
+        } else {
+            weight_compact.as_str()
+        };
         let brand_trimmed = lens.brand.trim();
         let badge = if brand_trimmed.is_empty() { None } else { Some(brand_trimmed.to_uppercase()) };
 
@@ -1410,7 +1434,7 @@ mod vector_font {
 
 #[cfg(test)]
 mod tests {
-    use eriscamera_optics::{einstein_grav_50, zeiss_planar_50};
+    use eriscamera_optics::{einstein_grav_50, kerr_spin_50, reissner_charged_50, singulux_50, zeiss_planar_50};
 
     use super::*;
 
@@ -1540,6 +1564,35 @@ mod tests {
         pure_bh.recompute_element_counts();
         let bh_spec = BannerSpec::from_lens(Some(&pure_bh), 2.0, 1.25);
         assert!(bh_spec.subtitle.contains("2 Black Holes"), "subtitle={}", bh_spec.subtitle);
+
+        let singulux_spec = BannerSpec::from_lens(Some(&singulux_50()), 2.8, 1.25);
+        assert!(singulux_spec.subtitle.contains("40 Black Holes"), "subtitle={}", singulux_spec.subtitle);
+        assert!(singulux_spec.subtitle.contains("Earths"), "subtitle={}", singulux_spec.subtitle);
+
+        let kerr_spec = BannerSpec::from_lens(Some(&kerr_spin_50()), 1.4, 1.25);
+        assert!(kerr_spec.subtitle.contains("Kerr a*=+0.95"), "subtitle={}", kerr_spec.subtitle);
+
+        let rn_spec = BannerSpec::from_lens(Some(&reissner_charged_50()), 1.4, 1.25);
+        assert!(rn_spec.subtitle.contains("RN q=0.92"), "subtitle={}", rn_spec.subtitle);
+
+        // Pure spinning Kerr BH pair (0 glass elements, counts non-Schwarzschild BHs).
+        let mut pure_kerr = einstein_grav_50();
+        pure_kerr.surfaces = vec![
+            eriscamera_optics::OpticalSurface::field(
+                eriscamera_optics::OpticalField::kerr_black_hole(1.5, 3.0, 0.9, 0.0),
+                8.0,
+                18.0,
+            ),
+            eriscamera_optics::OpticalSurface::field(
+                eriscamera_optics::OpticalField::charged_black_hole(1.5, 3.0, 0.8),
+                8.0,
+                18.0,
+            ),
+        ];
+        pure_kerr.recompute_element_counts();
+        let pure_kerr_spec = BannerSpec::from_lens(Some(&pure_kerr), 2.0, 1.25);
+        assert!(pure_kerr_spec.subtitle.contains("2 Black Holes"), "subtitle={}", pure_kerr_spec.subtitle);
+        assert!(pure_kerr_spec.subtitle.contains("KN a*=+0.90 q=0.80"), "subtitle={}", pure_kerr_spec.subtitle);
 
         let bypass = BannerSpec::from_lens(None, 1.4, 1.0);
         assert_eq!(bypass.title, "Native · Bypass");

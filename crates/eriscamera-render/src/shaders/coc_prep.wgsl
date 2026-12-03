@@ -19,7 +19,7 @@ struct CocPrepUniforms {
     _pad0: u32,
     focus_count: u32,
     field_curvature: f32,
-    _pad1: f32,
+    material_blur_mm: f32,
     _pad2: f32,
     focus_planes: array<vec4<f32>, 4>,
 };
@@ -129,7 +129,7 @@ fn coc_prep_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             best_defocus = d_i;
         }
     }
-    let defocus_d = best_defocus;
+    var defocus_d = best_defocus;
 
     var signed_coc_px: f32 = 0.0;
     if (u.bypass_lens == 0u) {
@@ -149,7 +149,13 @@ fn coc_prep_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let defocus_ramp = clamp(r_axis_defocus / max(max(r_axis_total, r_axis_defocus), 1e-4), 0.0, 1.0);
         let r_total_mm = sample_half_extent_mm(field_h, defocus_d) * u.f_stop_ratio;
         let r_scaled_mm = min(r_total_mm * defocus_ramp, r_axis_defocus * 1.65);
-        let r_defocus_mm = max(r_scaled_mm, r_axis_defocus * 0.45);
+        var r_defocus_mm = max(r_scaled_mm, r_axis_defocus * 0.45);
+        if (u.material_blur_mm > 1e-4) {
+            r_defocus_mm = sqrt(r_defocus_mm * r_defocus_mm + u.material_blur_mm * u.material_blur_mm);
+            if (abs(defocus_d) < 0.02) {
+                defocus_d = 0.02;
+            }
+        }
         let r_px = min(r_defocus_mm * u.px_per_mm, u.max_bokeh_radius_px);
         signed_coc_px = select(-r_px, r_px, defocus_d >= 0.0);
     }

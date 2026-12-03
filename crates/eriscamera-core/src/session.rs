@@ -84,6 +84,9 @@ pub struct PhotoSession {
     pub output_color_space: ColorSpace,
     /// Prepends the top matte-black lens banner (lens name + 2D slice + 3D iso) to previews & exports.
     pub show_lens_banner: bool,
+    /// When `true` (default), enables realistic Beer-Lambert absorption, Mie scattering haze, and
+    /// subsurface diffusion blur for optical media; when `false`, media act as ideal lossless glass.
+    pub realistic_materials: bool,
 }
 
 impl PhotoSession {
@@ -139,7 +142,14 @@ impl PhotoSession {
             character: config.character,
             output_color_space: config.output_color_space,
             show_lens_banner: config.show_lens_banner,
+            realistic_materials: config.realistic_materials,
         }
+    }
+
+    /// Toggles realistic material optics (Beer-Lambert spectral absorption, volumetric Mie
+    /// scattering haze, and subsurface diffusion blur vs. idealized lossless dielectrics).
+    pub fn set_realistic_materials(&mut self, enabled: bool) {
+        self.realistic_materials = enabled;
     }
 
     /// Returns the active `LensPrescription`, or `None` when in Bypass / Native mode.
@@ -345,6 +355,7 @@ impl PhotoSession {
         params.character = self.character;
         params.character.bokeh_quality = quality;
         params.output_color_space = self.output_color_space;
+        params.realistic_materials = self.realistic_materials;
         params
     }
 

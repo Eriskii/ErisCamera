@@ -287,11 +287,11 @@ impl LensPrescription {
     }
 
     /// Returns the strongest unbalanced open-air `OpticalField`, or `None` when the lens's
-    /// `GravitationalWell` fields form a symmetrically balanced off-axis multipole
-    /// (`>= 2` gravitational wells, no singularity inside the clear aperture, and net vector-sum
+    /// black-hole fields form a symmetrically balanced off-axis multipole
+    /// (`>= 2` black holes, no singularity inside the clear aperture, and net vector-sum
     /// gravitational acceleration at `(0, 0)` smaller than `1e-4`).
     ///
-    /// Balanced multi-black-hole lenses (such as a Russian Quadruplet vacuum lens) therefore
+    /// Balanced multi-black-hole lenses (such as Singulux 50mm f/2.8 APO-GR) therefore
     /// render 100% physically via their exact ray-traced PSF and distortion without applying a
     /// synthetic single-singularity screen-space Einstein warp.
     pub fn unbalanced_primary_field(&self) -> Option<OpticalField> {
@@ -300,18 +300,36 @@ impl LensPrescription {
         let mut sum_ax = 0.0_f64;
         let mut sum_ay = 0.0_f64;
 
-        for surf in &self.surfaces {
-            if let SurfaceKind::Field(field) = surf.kind
-                && field.kind == FieldKind::GravitationalWell
-            {
-                grav_count += 1;
-                let r_offset = field.offset_x_mm.hypot(field.offset_y_mm);
-                if r_offset <= surf.semi_diameter_mm.abs() {
-                    has_singularity_in_aperture = true;
+        let mut idx = 0usize;
+        while idx < self.surfaces.len() {
+            if let SurfaceKind::Field(_) = self.surfaces[idx].kind {
+                let mut end = idx;
+                while end + 1 < self.surfaces.len()
+                    && self.surfaces[end].thickness_mm <= 1e-6
+                    && matches!(self.surfaces[end + 1].kind, SurfaceKind::Field(_))
+                {
+                    end += 1;
                 }
-                let [ax, ay] = field.accel_xy(0.0, 0.0, LAMBDA_D_NM);
-                sum_ax += ax;
-                sum_ay += ay;
+                let raw_len = self.surfaces[end].thickness_mm;
+                let eff_len = if raw_len > 1e-6 { raw_len } else { 1.0 };
+
+                for surf in &self.surfaces[idx..=end] {
+                    if let SurfaceKind::Field(field) = surf.kind
+                        && field.kind.is_black_hole()
+                    {
+                        grav_count += 1;
+                        let r_offset = field.offset_x_mm.hypot(field.offset_y_mm);
+                        if r_offset <= surf.semi_diameter_mm.abs() {
+                            has_singularity_in_aperture = true;
+                        }
+                        let [ax, ay] = field.accel_xy_with_len(0.0, 0.0, LAMBDA_D_NM, eff_len);
+                        sum_ax += ax;
+                        sum_ay += ay;
+                    }
+                }
+                idx = end + 1;
+            } else {
+                idx += 1;
             }
         }
 
@@ -407,6 +425,9 @@ impl LensPrescription {
                         FieldKind::VortexTwist => 2,
                         FieldKind::ChromaticPrism => 3,
                         FieldKind::AcousticWave => 4,
+                        FieldKind::KerrBlackHole => 5,
+                        FieldKind::ChargedBlackHole => 6,
+                        FieldKind::KerrNewmanBlackHole => 7,
                     };
                     hasher.update([kind_tag]);
                     hash_f64(&mut hasher, field.strength);
@@ -414,10 +435,14 @@ impl LensPrescription {
                     hash_f64(&mut hasher, field.offset_x_mm);
                     hash_f64(&mut hasher, field.offset_y_mm);
                     hash_f64(&mut hasher, field.param);
+                    hash_f64(&mut hasher, field.spin);
+                    hash_f64(&mut hasher, field.charge);
                 }
             }
             hash_f64(&mut hasher, surf.thickness_mm);
             hash_f64(&mut hasher, surf.semi_diameter_mm);
+            hasher.update((surf.glass.name.len() as u64).to_le_bytes());
+            hasher.update(surf.glass.name.as_bytes());
             hash_f64(&mut hasher, surf.glass.n_d);
             hash_f64(&mut hasher, surf.glass.v_d);
             match surf.glass.p_g_f {
@@ -642,7 +667,7 @@ impl LensPrescription {
                 matches!(
                     s.kind,
                     SurfaceKind::Field(f)
-                        if f.kind == FieldKind::GravitationalWell
+                        if f.kind.is_black_hole()
                             && f.offset_x_mm.hypot(f.offset_y_mm) < s.semi_diameter_mm.abs().max(1.0)
                 )
             });
@@ -651,7 +676,7 @@ impl LensPrescription {
             let mut carrier = self.clone();
             for s in &mut carrier.surfaces {
                 if let SurfaceKind::Field(f) = s.kind
-                    && f.kind == FieldKind::GravitationalWell
+                    && f.kind.is_black_hole()
                     && f.offset_x_mm.hypot(f.offset_y_mm) < s.semi_diameter_mm.abs().max(1.0)
                 {
                     s.kind = SurfaceKind::flat();

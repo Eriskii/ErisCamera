@@ -20,6 +20,10 @@ const fn default_missing_config_version() -> u32 {
     0
 }
 
+const fn default_realistic_materials() -> bool {
+    true
+}
+
 /// Persistent user configuration stored at `~/.config/eriscamera/config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -54,6 +58,11 @@ pub struct AppConfig {
     /// Prepends a matte-black gallery header banner above rendered previews and exports showing
     /// the lens name, specs, weight, 2D optical cross-section slice, and 3D isometric lens render.
     pub show_lens_banner: bool,
+    /// Enables physical material optics (Beer-Lambert spectral absorption, volumetric Mie haze,
+    /// and subsurface diffusion blur for media like Liquid Cheddar, Melted Mozzarella, Water,
+    /// and Schott optical glasses). When `false`, every medium behaves as an ideal lossless dielectric.
+    #[serde(default = "default_realistic_materials")]
+    pub realistic_materials: bool,
 }
 
 impl Default for AppConfig {
@@ -71,6 +80,7 @@ impl Default for AppConfig {
             sdr_highlight_expansion: 0.0,
             advanced_mode: false,
             show_lens_banner: false,
+            realistic_materials: true,
         }
     }
 }

@@ -50,6 +50,8 @@ const STACK_ROW_GAP: f64 = 3.0;
 pub enum LensEditorEvent {
     /// Emitted on every live surface, glass, field, stop, or name edit.
     LiveEdit { lens: LensPrescription, is_live_drag: bool },
+    /// Toggles realistic material absorption & Mie scattering haze (cheese, water, optical glass).
+    ToggleRealisticMaterials(bool),
     /// Requests opening or focusing the interactive 3D Lens Viewer window.
     Open3dViewer,
     /// Requests the native `.erislens` Import dialog.
@@ -152,6 +154,23 @@ pub fn set_custom_glass_params(surf: &mut OpticalSurface, n_d: f64, v_d: f64) {
     surf.glass = Glass::from_nd_vd(format!("Custom (n={n_clean:.2}, V={v_clean:.1})"), n_clean, v_clean);
 }
 
+/// Applies `glass` to every non-air refractive element in `lens` (preserving inter-element air gaps)
+/// and returns the number of updated surfaces. No-op if `glass` is Air.
+pub fn apply_glass_to_all_elements(lens: &mut LensPrescription, glass: &Glass) -> usize {
+    if glass.is_air() {
+        return 0;
+    }
+    let mut updated = 0usize;
+    for surf in &mut lens.surfaces {
+        if matches!(surf.kind, SurfaceKind::Refract { .. }) && !surf.glass.is_air() {
+            surf.glass = glass.clone();
+            updated += 1;
+        }
+    }
+    lens.recompute_element_counts();
+    updated
+}
+
 /// Derives a clean filesystem/catalog slug ID from a human-readable lens name.
 pub fn make_lens_slug(name: &str) -> String {
     let mut out = String::new();
@@ -232,16 +251,24 @@ pub fn format_surface_row(index: usize, surf: &OpticalSurface) -> (String, Strin
         }
         SurfaceKind::Field(field) => {
             let short = match field.kind {
-                FieldKind::GravitationalWell => "Grav Field",
+                FieldKind::GravitationalWell => "Schw BH",
+                FieldKind::KerrBlackHole => "Kerr BH",
+                FieldKind::ChargedBlackHole => "RN BH",
+                FieldKind::KerrNewmanBlackHole => "KN BH",
                 FieldKind::RadialGrin => "GRIN",
                 FieldKind::VortexTwist => "Vortex",
                 FieldKind::ChromaticPrism => "Prism",
                 FieldKind::AcousticWave => "Acoustic",
             };
-            (
-                format!("#{num:<2} [{short}]"),
-                format!("str={:+.2}  L={:.1}mm  r={:.1}mm", field.strength, surf.thickness_mm, surf.semi_diameter_mm),
-            )
+            let mut spec = format!("str={:+.2}", field.strength);
+            if field.kind.supports_spin() {
+                spec.push_str(&format!(" a*={:+.2}", field.effective_spin()));
+            }
+            if field.kind.supports_charge() {
+                spec.push_str(&format!(" q={:.2}", field.effective_charge()));
+            }
+            spec.push_str(&format!("  L={:.1}mm", surf.thickness_mm));
+            (format!("#{num:<2} [{short}]"), spec)
         }
     }
 }
@@ -256,7 +283,13 @@ fn insertion_index(len: usize, after_index: Option<usize>) -> usize {
 fn surface_tag_color(surf: &OpticalSurface) -> Retained<NSColor> {
     match surf.kind {
         SurfaceKind::Stop => ns_color([0.95, 0.36, 0.44, 1.0]),
-        SurfaceKind::Field(_) => ns_color([0.24, 0.86, 0.78, 1.0]),
+        SurfaceKind::Field(f) => match f.kind {
+            FieldKind::GravitationalWell => ns_color([0.74, 0.56, 0.99, 1.0]),
+            FieldKind::KerrBlackHole => ns_color([0.98, 0.72, 0.24, 1.0]),
+            FieldKind::ChargedBlackHole => ns_color([0.24, 0.86, 0.98, 1.0]),
+            FieldKind::KerrNewmanBlackHole => ns_color([0.95, 0.48, 0.86, 1.0]),
+            _ => ns_color([0.24, 0.86, 0.78, 1.0]),
+        },
         SurfaceKind::Refract { .. } => {
             if surf.glass.is_air() {
                 color_secondary_label()
@@ -284,6 +317,7 @@ fn matching_catalog_glass_index(glass: &Glass, catalog: &[Glass]) -> Option<usiz
 struct EditorState {
     lens: LensPrescription,
     f_stop: f32,
+    realistic_materials: bool,
     selected_idx: Option<usize>,
     presets: Vec<LensPrescription>,
     glass_catalog: Vec<Glass>,
@@ -387,8 +421,10 @@ struct LensEditorInner {
     sl_conic: LabeledSlider,
     sl_a4: LabeledSlider,
     glass_popup: Retained<NSPopUpButton>,
+    apply_all_glass_btn: Retained<NSButton>,
     sl_glass_nd: LabeledSlider,
     sl_glass_vd: LabeledSlider,
+    realistic_materials_check: Retained<NSButton>,
 
     // Optical field inspector pane
     field_pane: Retained<FlippedView>,
@@ -400,7 +436,10 @@ struct LensEditorInner {
     sl_field_softening: LabeledSlider,
     sl_field_off_x: LabeledSlider,
     sl_field_off_y: LabeledSlider,
+    sl_field_spin: LabeledSlider,
+    sl_field_charge: LabeledSlider,
     sl_field_param: LabeledSlider,
+    field_extra_start_y: f64,
 
     // Aperture stop inspector pane
     stop_pane: Retained<FlippedView>,
@@ -432,6 +471,7 @@ impl LensEditorWindow {
         mtm: MainThreadMarker,
         initial_lens: LensPrescription,
         initial_f_stop: f32,
+        initial_realistic_materials: bool,
         presets: Vec<LensPrescription>,
         on_event: impl Fn(LensEditorEvent) + 'static,
     ) -> Self {
@@ -997,9 +1037,13 @@ impl LensEditorWindow {
             let glass_refs: Vec<&str> = glass_titles.iter().map(String::as_str).collect();
 
             let w_glass = weak.clone();
+            let apply_all_w = 86.0;
             let (glass_popup, glass_act) = make_popup_button(
                 mtm,
-                CGRect::new(CGPoint::new(102.0, ry), CGSize::new((right_w - 102.0).max(160.0), 24.0)),
+                CGRect::new(
+                    CGPoint::new(102.0, ry),
+                    CGSize::new((right_w - 102.0 - apply_all_w - 6.0).max(120.0), 24.0),
+                ),
                 &glass_refs,
                 NSControlSize::Small,
                 move |idx| {
@@ -1010,6 +1054,24 @@ impl LensEditorWindow {
             );
             refract_pane.addSubview(&glass_popup);
             popups.push(glass_act);
+
+            let w_apply_all = weak.clone();
+            let (apply_all_glass_btn, apply_all_act) = make_push_button(
+                mtm,
+                CGRect::new(CGPoint::new(right_w - apply_all_w, ry), CGSize::new(apply_all_w, 24.0)),
+                "Apply to All",
+                NSControlSize::Small,
+                move || {
+                    if let Some(ed) = w_apply_all.upgrade() {
+                        ed.on_apply_glass_to_all();
+                    }
+                },
+            );
+            apply_all_glass_btn.setToolTip(Some(&NSString::from_str(
+                "Fill every glass element in this lens with the selected material (keeps inter-element air gaps)",
+            )));
+            refract_pane.addSubview(&apply_all_glass_btn);
+            actions.push(apply_all_act);
             ry += 32.0;
 
             let fmt_nd = |v: f64| format!("n = {v:+.2}");
@@ -1061,7 +1123,26 @@ impl LensEditorWindow {
             );
             sl_glass_vd.container.setFrame(CGRect::new(CGPoint::new(0.0, ry), CGSize::new(right_w, 34.0)));
             refract_pane.addSubview(&sl_glass_vd.container);
-            ry += 44.0;
+            ry += 40.0;
+
+            let w_rmat = weak.clone();
+            let (realistic_materials_check, rmat_act) = make_checkbox(
+                mtm,
+                CGRect::new(CGPoint::new(0.0, ry), CGSize::new(right_w, 18.0)),
+                "Realistic Material Optics (Beer-Lambert Tint & Mie Haze)",
+                initial_realistic_materials,
+                move |enabled| {
+                    if let Some(ed) = w_rmat.upgrade() {
+                        ed.on_toggle_realistic_materials(enabled);
+                    }
+                },
+            );
+            realistic_materials_check.setToolTip(Some(&NSString::from_str(
+                "When enabled, Liquid Cheddar, Melted Mozzarella, Water, and Schott glasses apply physical spectral absorption and subsurface scattering haze",
+            )));
+            refract_pane.addSubview(&realistic_materials_check);
+            toggles.push(rmat_act);
+            ry += 28.0;
             refract_pane.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(right_w, ry)));
             right_doc.addSubview(&refract_pane);
 
@@ -1225,11 +1306,58 @@ impl LensEditorWindow {
             field_pane.addSubview(&sl_field_off_y.container);
             fy += 38.0;
 
+            let field_extra_start_y = fy;
+            let w_fspin = weak.clone();
+            let sl_field_spin = LabeledSlider::new_live(
+                mtm,
+                right_w,
+                "Kerr Spin a* (Frame-Dragging)",
+                -1.0,
+                1.0,
+                0.0,
+                fmt_kerr_spin,
+                move |v, drag| {
+                    if let Some(ed) = w_fspin.upgrade() {
+                        ed.mutate_selected(drag, |surf, _| {
+                            if let SurfaceKind::Field(f) = &mut surf.kind {
+                                f.spin = v.clamp(-1.0, 1.0);
+                            }
+                        });
+                    }
+                },
+            );
+            sl_field_spin.container.setFrame(CGRect::new(CGPoint::new(0.0, fy), CGSize::new(right_w, 34.0)));
+            field_pane.addSubview(&sl_field_spin.container);
+            fy += 38.0;
+
+            let w_fcharge = weak.clone();
+            let sl_field_charge = LabeledSlider::new_live(
+                mtm,
+                right_w,
+                "RN Electric Charge q (Q / Q_max)",
+                0.0,
+                1.0,
+                0.0,
+                fmt_rn_charge,
+                move |v, drag| {
+                    if let Some(ed) = w_fcharge.upgrade() {
+                        ed.mutate_selected(drag, |surf, _| {
+                            if let SurfaceKind::Field(f) = &mut surf.kind {
+                                f.charge = v.clamp(0.0, 1.0);
+                            }
+                        });
+                    }
+                },
+            );
+            sl_field_charge.container.setFrame(CGRect::new(CGPoint::new(0.0, fy), CGSize::new(right_w, 34.0)));
+            field_pane.addSubview(&sl_field_charge.container);
+            fy += 38.0;
+
             let w_fparam = weak.clone();
             let sl_field_param = LabeledSlider::new_live(
                 mtm,
                 right_w,
-                "Wave Freq / Prism Angle",
+                "Wave Freq / Prism Angle / Spin Tilt",
                 0.0,
                 360.0,
                 0.0,
@@ -1381,8 +1509,10 @@ impl LensEditorWindow {
                 sl_conic,
                 sl_a4,
                 glass_popup,
+                apply_all_glass_btn,
                 sl_glass_nd,
                 sl_glass_vd,
+                realistic_materials_check,
                 field_pane,
                 field_hdr,
                 field_type_popup,
@@ -1392,7 +1522,10 @@ impl LensEditorWindow {
                 sl_field_softening,
                 sl_field_off_x,
                 sl_field_off_y,
+                sl_field_spin,
+                sl_field_charge,
                 sl_field_param,
+                field_extra_start_y,
                 stop_pane,
                 stop_hdr,
                 sl_stop_semi_diam,
@@ -1402,6 +1535,7 @@ impl LensEditorWindow {
                 state: RefCell::new(EditorState {
                     lens: initial_lens,
                     f_stop: initial_f_stop,
+                    realistic_materials: initial_realistic_materials,
                     selected_idx,
                     presets,
                     glass_catalog,
@@ -1436,12 +1570,19 @@ impl LensEditorWindow {
         self.inner.window.close();
     }
 
-    /// Synchronizes the editor with an externally changed active lens, f-stop, or preset library.
-    pub fn sync_from_session(&self, lens: Option<&LensPrescription>, f_stop: f32, presets: Vec<LensPrescription>) {
+    /// Synchronizes the editor with an externally changed active lens, f-stop, material toggle, or preset library.
+    pub fn sync_from_session(
+        &self,
+        lens: Option<&LensPrescription>,
+        f_stop: f32,
+        realistic_materials: bool,
+        presets: Vec<LensPrescription>,
+    ) {
         let mut needs_stack_rebuild = false;
         {
             let mut st = self.inner.state.borrow_mut();
             st.f_stop = f_stop;
+            st.realistic_materials = realistic_materials;
             st.presets = presets;
             if let Some(incoming) = lens
                 && (st.lens.geometry_hash() != incoming.geometry_hash() || st.lens.id != incoming.id)
@@ -1530,10 +1671,14 @@ impl LensEditorInner {
         // Reflow inspector widths
         self.refract_hdr.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new((inner_rw - 100.0).max(120.0), 18.0)));
         self.flat_check.setFrame(CGRect::new(CGPoint::new(inner_rw - 92.0, 0.0), CGSize::new(92.0, 18.0)));
+        let apply_all_w = 86.0;
+        let glass_y = self.glass_popup.frame().origin.y;
         self.glass_popup.setFrame(CGRect::new(
-            CGPoint::new(102.0, self.glass_popup.frame().origin.y),
-            CGSize::new((inner_rw - 102.0).max(140.0), 24.0),
+            CGPoint::new(102.0, glass_y),
+            CGSize::new((inner_rw - 102.0 - apply_all_w - 6.0).max(110.0), 24.0),
         ));
+        self.apply_all_glass_btn
+            .setFrame(CGRect::new(CGPoint::new(inner_rw - apply_all_w, glass_y), CGSize::new(apply_all_w, 24.0)));
         for sl in [
             &self.sl_radius,
             &self.sl_thickness,
@@ -1545,6 +1690,10 @@ impl LensEditorInner {
         ] {
             sl.set_width(inner_rw);
         }
+        self.realistic_materials_check.setFrame(CGRect::new(
+            CGPoint::new(0.0, self.realistic_materials_check.frame().origin.y),
+            CGSize::new(inner_rw, 18.0),
+        ));
         let rh = self.refract_pane.frame().size.height;
         self.refract_pane.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(inner_rw, rh)));
 
@@ -1560,6 +1709,8 @@ impl LensEditorInner {
             &self.sl_field_softening,
             &self.sl_field_off_x,
             &self.sl_field_off_y,
+            &self.sl_field_spin,
+            &self.sl_field_charge,
             &self.sl_field_param,
         ] {
             sl.set_width(inner_rw);
@@ -1703,6 +1854,30 @@ impl LensEditorInner {
         self.emit(LensEditorEvent::LiveEdit { lens: maybe_lens, is_live_drag: false });
     }
 
+    fn on_apply_glass_to_all(&self) {
+        let maybe_lens = {
+            let mut st = self.state.borrow_mut();
+            let Some(sel) = st.selected_idx else {
+                return;
+            };
+            let Some(glass) = st.lens.surfaces.get(sel).map(|s| s.glass.clone()) else {
+                return;
+            };
+            if apply_glass_to_all_elements(&mut st.lens, &glass) == 0 {
+                return;
+            }
+            st.lens.clone()
+        };
+        self.refresh_bench_and_stack_labels();
+        self.refresh_selection_and_inspector();
+        self.emit(LensEditorEvent::LiveEdit { lens: maybe_lens, is_live_drag: false });
+    }
+
+    fn on_toggle_realistic_materials(&self, enabled: bool) {
+        self.state.borrow_mut().realistic_materials = enabled;
+        self.emit(LensEditorEvent::ToggleRealisticMaterials(enabled));
+    }
+
     fn on_select_field_type(&self, idx: isize) {
         let Some(&kind) = FieldKind::ALL.get(idx as usize) else {
             return;
@@ -1716,8 +1891,32 @@ impl LensEditorInner {
                 && let SurfaceKind::Field(field) = &mut surf.kind
             {
                 field.kind = kind;
-                // Provide sensible default `param` when switching to Prism or Acoustic Wave.
+                // Provide sensible physical defaults when switching optical field families.
                 match kind {
+                    FieldKind::GravitationalWell => {
+                        field.spin = 0.0;
+                        field.charge = 0.0;
+                    }
+                    FieldKind::KerrBlackHole => {
+                        if field.spin.abs() < 1e-4 {
+                            field.spin = 0.85;
+                        }
+                        field.charge = 0.0;
+                    }
+                    FieldKind::ChargedBlackHole => {
+                        field.spin = 0.0;
+                        if field.charge < 1e-4 {
+                            field.charge = 0.85;
+                        }
+                    }
+                    FieldKind::KerrNewmanBlackHole => {
+                        if field.spin.abs() < 1e-4 {
+                            field.spin = 0.70;
+                        }
+                        if field.charge < 1e-4 {
+                            field.charge = 0.65;
+                        }
+                    }
                     FieldKind::ChromaticPrism if field.param == 0.0 => field.param = 90.0,
                     FieldKind::AcousticWave if field.param <= 0.05 || field.param > 5.0 => field.param = 0.7,
                     _ => {}
@@ -1879,10 +2078,17 @@ impl LensEditorInner {
     }
 
     fn refresh_selection_and_inspector(&self) {
-        let (selected_idx, surf_count, selected_surf, iris, glass_catalog) = {
+        let (selected_idx, surf_count, selected_surf, iris, glass_catalog, realistic_materials) = {
             let st = self.state.borrow();
             let surf = st.selected_idx.and_then(|i| st.lens.surfaces.get(i).cloned());
-            (st.selected_idx, st.lens.surfaces.len(), surf, st.lens.iris, st.glass_catalog.clone())
+            (
+                st.selected_idx,
+                st.lens.surfaces.len(),
+                surf,
+                st.lens.iris,
+                st.glass_catalog.clone(),
+                st.realistic_materials,
+            )
         };
 
         // Highlight selected row in stack list
@@ -1939,8 +2145,13 @@ impl LensEditorInner {
                 if self.glass_popup.indexOfSelectedItem() != popup_idx {
                     self.glass_popup.selectItemAtIndex(popup_idx);
                 }
+                self.apply_all_glass_btn.setEnabled(!surf.glass.is_air());
                 self.sl_glass_nd.set_value(surf.glass.n_d.clamp(-3.0, 5.0));
                 self.sl_glass_vd.set_value(surf.glass.v_d.clamp(-100.0, 150.0));
+                let rmat_state = if realistic_materials { NSControlStateValueOn } else { NSControlStateValueOff };
+                if self.realistic_materials_check.state() != rmat_state {
+                    self.realistic_materials_check.setState(rmat_state);
+                }
             }
             SurfaceKind::Field(field) => {
                 self.refract_pane.setHidden(true);
@@ -1962,20 +2173,61 @@ impl LensEditorInner {
                 self.sl_field_off_x.set_value(field.offset_x_mm.clamp(-20.0, 20.0));
                 self.sl_field_off_y.set_value(field.offset_y_mm.clamp(-20.0, 20.0));
 
+                let mut fy = self.field_extra_start_y;
+                let w_f = self.field_pane.frame().size.width;
+
+                if field.kind.supports_spin() {
+                    self.sl_field_spin.container.setFrame(CGRect::new(CGPoint::new(0.0, fy), CGSize::new(w_f, 34.0)));
+                    self.sl_field_spin.set_enabled(true);
+                    self.sl_field_spin.set_hidden(false);
+                    self.sl_field_spin.set_value(field.spin.clamp(-1.0, 1.0));
+                    fy += 38.0;
+                } else {
+                    self.sl_field_spin.set_hidden(true);
+                }
+
+                if field.kind.supports_charge() {
+                    self.sl_field_charge.container.setFrame(CGRect::new(CGPoint::new(0.0, fy), CGSize::new(w_f, 34.0)));
+                    self.sl_field_charge.set_enabled(true);
+                    self.sl_field_charge.set_hidden(false);
+                    self.sl_field_charge.set_value(field.charge.clamp(0.0, 1.0));
+                    fy += 38.0;
+                } else {
+                    self.sl_field_charge.set_hidden(true);
+                }
+
                 match field.kind {
+                    FieldKind::KerrBlackHole | FieldKind::KerrNewmanBlackHole => {
+                        self.sl_field_param
+                            .container
+                            .setFrame(CGRect::new(CGPoint::new(0.0, fy), CGSize::new(w_f, 34.0)));
+                        self.sl_field_param.reconfigure("Spin Axis Tilt (°)", 0.0, 360.0, fmt_prism_deg);
+                        self.sl_field_param.set_enabled(true);
+                        self.sl_field_param.set_hidden(false);
+                        self.sl_field_param.set_value(field.param.rem_euclid(360.0));
+                    }
                     FieldKind::ChromaticPrism => {
+                        self.sl_field_param
+                            .container
+                            .setFrame(CGRect::new(CGPoint::new(0.0, fy), CGSize::new(w_f, 34.0)));
                         self.sl_field_param.reconfigure("Prism Dispersion Angle (°)", 0.0, 360.0, fmt_prism_deg);
                         self.sl_field_param.set_enabled(true);
                         self.sl_field_param.set_hidden(false);
                         self.sl_field_param.set_value(field.param.clamp(0.0, 360.0));
                     }
                     FieldKind::AcousticWave => {
+                        self.sl_field_param
+                            .container
+                            .setFrame(CGRect::new(CGPoint::new(0.0, fy), CGSize::new(w_f, 34.0)));
                         self.sl_field_param.reconfigure("Acoustic Wave Frequency", 0.1, 5.0, fmt_wave_freq);
                         self.sl_field_param.set_enabled(true);
                         self.sl_field_param.set_hidden(false);
                         self.sl_field_param.set_value(field.param.clamp(0.1, 5.0));
                     }
-                    FieldKind::GravitationalWell | FieldKind::RadialGrin | FieldKind::VortexTwist => {
+                    FieldKind::GravitationalWell
+                    | FieldKind::ChargedBlackHole
+                    | FieldKind::RadialGrin
+                    | FieldKind::VortexTwist => {
                         self.sl_field_param.set_hidden(true);
                     }
                 }
@@ -1999,6 +2251,14 @@ impl LensEditorInner {
     }
 }
 
+fn fmt_kerr_spin(v: f64) -> String {
+    format!("a* = {v:+.2}")
+}
+
+fn fmt_rn_charge(v: f64) -> String {
+    format!("q = {v:.2}")
+}
+
 fn fmt_prism_deg(v: f64) -> String {
     format!("{v:.0}°")
 }
@@ -2009,7 +2269,9 @@ fn fmt_wave_freq(v: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use eriscamera_optics::{einstein_grav_50, schwarzschild_quad_50, zeiss_planar_50};
+    use eriscamera_optics::{
+        einstein_grav_50, kerr_spin_50, reissner_charged_50, schwarzschild_quad_50, zeiss_planar_50,
+    };
 
     use super::*;
 
@@ -2104,22 +2366,35 @@ mod tests {
         assert!(planar_tele.contains("Weight:"), "planar_tele={planar_tele}");
         assert!(planar_tele.contains("glass") && planar_tele.contains("barrel"), "planar_tele={planar_tele}");
 
-        for surf in &mut planar.surfaces {
-            if !surf.glass.is_air() {
-                surf.glass = Glass::water();
-            }
-        }
-        let water_mass_g = estimate_lens_mass(&planar).glass_mass_grams;
-        assert!(water_mass_g < glass_mass_g * 0.5, "water={water_mass_g}g vs glass={glass_mass_g}g");
-        let water_tele = format_optical_telemetry(&planar, 1.4);
-        assert_ne!(planar_tele, water_tele);
+        let updated = apply_glass_to_all_elements(&mut planar, &Glass::liquid_cheddar());
+        assert_eq!(updated, 7, "all 7 non-air glass surfaces should become Liquid Cheddar");
+        assert!(planar.surfaces.iter().any(|s| s.glass.is_air()), "air gaps must stay air");
+        assert!(
+            planar.surfaces.iter().filter(|s| !s.glass.is_air()).all(|s| s.glass.name == "Liquid Cheddar"),
+            "every glass element should now be Liquid Cheddar"
+        );
+        let cheddar_mass_g = estimate_lens_mass(&planar).glass_mass_grams;
+        assert!(cheddar_mass_g < glass_mass_g * 0.5, "cheddar={cheddar_mass_g}g vs glass={glass_mass_g}g");
+        let cheddar_tele = format_optical_telemetry(&planar, 1.4);
+        assert_ne!(planar_tele, cheddar_tele);
 
-        // Pure 16-BH Quadruplet reports relativistic mass + 0 g glass.
+        // Pure 40-BH Singulux reports relativistic mass + 0 g glass.
         let bh_tele = format_optical_telemetry(&schwarzschild_quad_50(), 2.8);
         assert!(
-            bh_tele.contains("16 Fields") && bh_tele.contains("Weight:") && bh_tele.contains("0 g glass"),
+            bh_tele.contains("40 Fields") && bh_tele.contains("Weight:") && bh_tele.contains("0 g glass"),
             "bh_tele={bh_tele}"
         );
+
+        // Kerr & Reissner-Nordström stack rows display spin a* and charge q clearly.
+        let kerr = kerr_spin_50();
+        let kerr_field_surf = kerr.surfaces.iter().find(|s| matches!(s.kind, SurfaceKind::Field(_))).unwrap();
+        let (k_tag, k_spec) = format_surface_row(0, kerr_field_surf);
+        assert!(k_tag.contains("Kerr BH") && k_spec.contains("a*=+0.95"), "k_tag={k_tag} k_spec={k_spec}");
+
+        let rn = reissner_charged_50();
+        let rn_field_surf = rn.surfaces.iter().find(|s| matches!(s.kind, SurfaceKind::Field(_))).unwrap();
+        let (r_tag, r_spec) = format_surface_row(0, rn_field_surf);
+        assert!(r_tag.contains("RN BH") && r_spec.contains("q=0.92"), "r_tag={r_tag} r_spec={r_spec}");
 
         assert_eq!(make_lens_slug("My Gravitational 50mm!"), "my-gravitational-50mm");
         assert_eq!(make_lens_slug("   "), "custom-lens");

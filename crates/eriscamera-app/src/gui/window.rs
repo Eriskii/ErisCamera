@@ -381,6 +381,20 @@ fn install_main_menu(
         let w = Rc::downgrade(ctrl);
         add_item(
             &view_menu,
+            "Realistic Materials (Tint & Haze)",
+            "M",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            Box::new(move || {
+                if let Some(c) = w.upgrade() {
+                    c.handle_ui_action(UiAction::ToggleRealisticMaterials);
+                }
+            }),
+        );
+    }
+    {
+        let w = Rc::downgrade(ctrl);
+        add_item(
+            &view_menu,
             "Top Lens Banner",
             "B",
             NSEventModifierFlags::Command | NSEventModifierFlags::Shift,

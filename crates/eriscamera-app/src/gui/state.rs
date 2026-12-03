@@ -259,6 +259,7 @@ impl AppController {
                                 session.perspective_warp_override = prev.perspective_warp_override;
                                 session.distance_mapping = prev.distance_mapping;
                                 session.character = prev.character;
+                                session.set_realistic_materials(prev.realistic_materials);
                                 session.show_lens_banner = prev.show_lens_banner;
                             }
                             st.session = Some(session);
@@ -507,6 +508,14 @@ impl AppController {
             UiAction::SetToneMap(curve) => {
                 self.edit_character(|c| c.tonemap_curve = curve);
                 self.sync_ui_only();
+            }
+            UiAction::SetRealisticMaterials(enabled) => self.set_realistic_materials(enabled),
+            UiAction::ToggleRealisticMaterials => {
+                let next = {
+                    let st = self.state.borrow();
+                    !st.session.as_ref().map_or(st.engine.config.realistic_materials, |s| s.realistic_materials)
+                };
+                self.set_realistic_materials(next);
             }
             UiAction::SetShowLensBanner(enabled) => self.set_show_lens_banner(enabled),
             UiAction::ToggleShowLensBanner => {
@@ -883,6 +892,19 @@ impl AppController {
         self.sync_ui_only();
     }
 
+    fn set_realistic_materials(&self, enabled: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.engine.config.realistic_materials = enabled;
+            if let Some(s) = st.session.as_mut() {
+                s.set_realistic_materials(enabled);
+            }
+            let _ = st.engine.config.save();
+        }
+        self.render_and_sync();
+        self.sync_lens_editor_if_open();
+    }
+
     fn set_show_lens_banner(&self, enabled: bool) {
         {
             let mut st = self.state.borrow_mut();
@@ -897,27 +919,29 @@ impl AppController {
 
     /// Opens or focuses the floating native macOS Lens Lab Optical Designer window.
     pub fn open_lens_editor(&self) {
-        let (initial_lens, f_stop, presets) = {
+        let (initial_lens, f_stop, realistic_materials, presets) = {
             let st = self.state.borrow();
             let lens = st.session.as_ref().and_then(PhotoSession::active_lens).unwrap_or_else(zeiss_planar_50);
             let f_stop = st.session.as_ref().map_or(1.4, |s| s.f_stop);
-            (lens, f_stop, st.engine.all_lenses())
+            let realistic = st.session.as_ref().map_or(st.engine.config.realistic_materials, |s| s.realistic_materials);
+            (lens, f_stop, realistic, st.engine.all_lenses())
         };
 
         if let Some(editor) = self.lens_editor.get() {
-            editor.sync_from_session(Some(&initial_lens), f_stop, presets);
+            editor.sync_from_session(Some(&initial_lens), f_stop, realistic_materials, presets);
             editor.show();
             return;
         }
 
         let mtm = self.mtm;
-        let editor = LensEditorWindow::new(mtm, initial_lens, f_stop, presets, move |event| {
+        let editor = LensEditorWindow::new(mtm, initial_lens, f_stop, realistic_materials, presets, move |event| {
             let ctrl = ACTIVE_CONTROLLER.with(|slot| slot.borrow().upgrade());
             let Some(ctrl) = ctrl else {
                 return;
             };
             match event {
                 LensEditorEvent::LiveEdit { lens, is_live_drag } => ctrl.apply_live_lens_edit(lens, is_live_drag),
+                LensEditorEvent::ToggleRealisticMaterials(enabled) => ctrl.set_realistic_materials(enabled),
                 LensEditorEvent::Open3dViewer => ctrl.open_lens_3d_viewer(),
                 LensEditorEvent::ImportLens => ctrl.prompt_import_lens(),
                 LensEditorEvent::ExportLens(lens) => ctrl.prompt_export_lens_prescription(&lens),
@@ -1012,13 +1036,14 @@ impl AppController {
         let Some(editor) = self.lens_editor.get() else {
             return;
         };
-        let (active_lens, f_stop, presets) = {
+        let (active_lens, f_stop, realistic_materials, presets) = {
             let st = self.state.borrow();
             let lens = st.session.as_ref().and_then(PhotoSession::active_lens);
             let f_stop = st.session.as_ref().map_or(1.4, |s| s.f_stop);
-            (lens, f_stop, st.engine.all_lenses())
+            let realistic = st.session.as_ref().map_or(st.engine.config.realistic_materials, |s| s.realistic_materials);
+            (lens, f_stop, realistic, st.engine.all_lenses())
         };
-        editor.sync_from_session(active_lens.as_ref(), f_stop, presets);
+        editor.sync_from_session(active_lens.as_ref(), f_stop, realistic_materials, presets);
     }
 
     fn sync_lens_3d_viewer_if_open(&self) {
@@ -1813,6 +1838,7 @@ fn build_ui_sync_snapshot(st: &AppState, sess: &PhotoSession) -> UiSyncSnapshot 
         focus_distance_m: sess.focus_distance_m,
         focus_point_count: 1 + sess.extra_focus_points.len(),
         character: sess.character,
+        realistic_materials: sess.realistic_materials,
         show_lens_banner: sess.show_lens_banner,
         depth_backend_name: sess.full_depth.backend_name.clone(),
         selected_tier: tier,
