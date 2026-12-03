@@ -82,8 +82,80 @@ impl Orientation {
     }
 }
 
+/// Geographic coordinates extracted from EXIF GPS IFD.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpsMetadata {
+    /// Signed decimal latitude in degrees (`+` North, `-` South).
+    pub latitude_deg: f64,
+    /// Signed decimal longitude in degrees (`+` East, `-` West).
+    pub longitude_deg: f64,
+    /// Optional altitude in meters above sea level (`-` below sea level).
+    pub altitude_m: Option<f64>,
+}
+
+/// Camera RAW color calibration metadata captured during linear RAW decoding and preserved
+/// for pass-through Linear DNG export.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawCameraColorProfile {
+    /// 3×3 matrix converting CIE XYZ (under `calibration_illuminant_1`) to camera RGB.
+    pub color_matrix_1: [[f32; 3]; 3],
+    /// EXIF/DNG illuminant code (`21` = D65, `23` = D50, `17` = StdA).
+    pub calibration_illuminant_1: u16,
+    /// As-shot white-balance neutral coordinates in camera space (normalized to green = 1.0).
+    pub as_shot_neutral: [f32; 3],
+    /// Baseline exposure offset in EV stops.
+    pub baseline_exposure: f32,
+    /// Unique camera model identifier string for DNG `UniqueCameraModel`.
+    pub unique_camera_model: Option<String>,
+    /// True when decoded in unclipped pure linear RAW pass-through mode.
+    pub linear_passthrough_decoded: bool,
+}
+
+impl Default for RawCameraColorProfile {
+    fn default() -> Self {
+        Self {
+            color_matrix_1: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            calibration_illuminant_1: 21,
+            as_shot_neutral: [1.0, 1.0, 1.0],
+            baseline_exposure: 0.0,
+            unique_camera_model: None,
+            linear_passthrough_decoded: false,
+        }
+    }
+}
+
+/// Native taking-lens optical distortion and vignetting correction metadata parsed from DNG
+/// `OpcodeList1/2/3` (`WarpRectilinear`, `FixVignetteRadial`) or inferred from EXIF lens tags.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NativeLensCorrection {
+    /// DNG `FixVignetteRadial` polynomial gains `k0..k4` (`g(r) = 1 + k0 r^2 + k1 r^4 + ...`).
+    pub vignette_k: [f32; 5],
+    /// Normalized optical center `[cx, cy]` in `[0, 1]^2` for radial vignetting.
+    pub vignette_center: [f32; 2],
+    /// DNG `WarpRectilinear` radial distortion coefficients `kr0..kr3` (`f(r) = kr0 + kr1 r^2 + kr2 r^4 + kr3 r^6`).
+    pub distortion_k: [f32; 4],
+    /// Estimated corner light falloff fraction (`0.0` = none, `0.35` = 35% darker in corners).
+    pub estimated_corner_falloff: f32,
+    /// Origin of this correction profile (e.g. `"DNG OpcodeList"`).
+    pub source: String,
+}
+
+impl NativeLensCorrection {
+    /// Returns `true` if a non-trivial vignetting correction polynomial is present.
+    pub fn has_vignette(&self) -> bool {
+        self.vignette_k.iter().any(|k| k.is_finite() && k.abs() > 1e-4)
+    }
+
+    /// Returns `true` if a non-trivial rectilinear radial distortion polynomial is present.
+    pub fn has_distortion(&self) -> bool {
+        let k0_off = (self.distortion_k[0] - 1.0).abs() > 1e-4 && self.distortion_k[0].abs() > 1e-4;
+        k0_off || self.distortion_k[1..].iter().any(|k| k.is_finite() && k.abs() > 1e-4)
+    }
+}
+
 /// Extracted photographic & camera telemetry metadata for a decoded image.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PhotoMetadata {
     /// Final upright pixel width.
     pub width: u32,
@@ -103,8 +175,32 @@ pub struct PhotoMetadata {
     pub camera_make: Option<String>,
     /// Camera body model string (e.g. `"iPhone 16 Pro"`, `"ILCE-7RM5"`).
     pub camera_model: Option<String>,
-    /// Lens model description string.
+    /// Lens manufacturer string (EXIF `LensMake`).
+    pub lens_make: Option<String>,
+    /// Lens model description string (EXIF `LensModel`).
     pub lens_model: Option<String>,
+    /// EXIF `LensSpecification` (`[min_fl, max_fl, min_f_at_min_fl, min_f_at_max_fl]`).
+    pub lens_spec: Option<[f32; 4]>,
+    /// EXIF `SubjectDistance` in meters (focus distance recorded by the taking camera, if present).
+    pub subject_distance_m: Option<f32>,
+    /// Explicit or derived sensor crop factor relative to 35mm full frame (`1.0` = FF, `1.5` = APS-C).
+    pub sensor_crop_factor: Option<f32>,
+    /// Original capture timestamp (`YYYY:MM:DD HH:MM:SS`).
+    pub date_time_original: Option<String>,
+    /// Digitized timestamp (`YYYY:MM:DD HH:MM:SS`).
+    pub date_time_digitized: Option<String>,
+    /// Photographer / Artist tag.
+    pub artist: Option<String>,
+    /// Copyright notice tag.
+    pub copyright: Option<String>,
+    /// Geographic location extracted from EXIF GPS IFD.
+    pub gps: Option<GpsMetadata>,
+    /// Camera color profile captured from RAW decoding.
+    pub raw_color_profile: Option<RawCameraColorProfile>,
+    /// Native taking-lens vignetting/distortion opcodes from DNG/EXIF.
+    pub native_lens_correction: Option<NativeLensCorrection>,
+    /// True when the source container embeds an Apple Portrait / LiDAR auxiliary depth map.
+    pub has_embedded_depth: bool,
     /// EXIF orientation detected in the file.
     pub orientation: Orientation,
     /// Whether the source was a linear RAW/DNG/HDR capture.
@@ -113,12 +209,68 @@ pub struct PhotoMetadata {
     pub format_label: String,
 }
 
+/// Metadata written into exported photographs (`JPEG`, `HEIC`, `PNG`, `TIFF`, `Linear DNG`).
+#[derive(Debug, Clone, Default)]
+pub struct ExportMetadata {
+    /// Original camera metadata copied through from the source photograph.
+    pub source: PhotoMetadata,
+    /// Optional path to the original source file (enables lossless ImageIO dictionary passthrough).
+    pub source_path: Option<std::path::PathBuf>,
+    /// Human-readable description of the emulated optical lens & aperture (written to `ImageDescription`).
+    pub emulated_lens_note: Option<String>,
+    /// Software tag written to exported files (defaults to `"ErisCamera"`).
+    pub software: String,
+    /// When `false`, suppresses EXIF writing (privacy strip mode).
+    pub preserve_exif: bool,
+}
+
+impl ExportMetadata {
+    /// Creates an export metadata bundle preserving original EXIF and tagging `ErisCamera`.
+    pub fn from_source(
+        source: PhotoMetadata,
+        source_path: Option<std::path::PathBuf>,
+        emulated_lens_note: Option<String>,
+    ) -> Self {
+        Self { source, source_path, emulated_lens_note, software: "ErisCamera".to_string(), preserve_exif: true }
+    }
+}
+
 impl PhotoMetadata {
+    /// Returns the sensor crop factor relative to 35mm full-frame (`36 mm` wide), derived from:
+    /// 1. Explicit `sensor_crop_factor`
+    /// 2. Exact `FocalLengthIn35mmFilm / FocalLength` ratio when both EXIF tags are present
+    /// 3. Known camera body sensor database (medium format, full-frame, APS-C, MFT, 1-inch, phones).
+    pub fn effective_crop_factor(&self) -> Option<f32> {
+        if let Some(c) = self.sensor_crop_factor
+            && c.is_finite()
+            && (0.35..=14.0).contains(&c)
+        {
+            return Some(c);
+        }
+        if let (Some(f35), Some(f_phys)) = (self.focal_length_35mm_equiv, self.focal_length_mm)
+            && f35.is_finite()
+            && f_phys.is_finite()
+            && f35 > 1.0
+            && f_phys > 0.5
+        {
+            let ratio = f35 / f_phys;
+            if (0.45..=14.0).contains(&ratio) {
+                return Some(ratio);
+            }
+        }
+        known_camera_crop_factor(self.camera_make.as_deref(), self.camera_model.as_deref())
+    }
+
+    /// Returns the estimated sensor width in millimeters (`36.0 / crop_factor`).
+    pub fn effective_sensor_width_mm(&self) -> Option<f32> {
+        self.effective_crop_factor().map(|c| 36.0 / c)
+    }
+
     /// Returns the effective 35mm-equivalent focal length in millimeters.
     ///
-    /// Uses `focal_length_35mm_equiv` when present and positive. When absent, falls back to
-    /// `focal_length_mm` only if the camera body is a known 35mm full-frame sensor; otherwise
-    /// returns `None` so Depth Pro's FOV estimator can infer the focal length directly.
+    /// Uses `focal_length_35mm_equiv` when present and positive. When absent, scales
+    /// `focal_length_mm` by the known camera body crop factor (returning `None` for unknown
+    /// bodies so Depth Pro's FOV estimator can infer the focal length directly).
     pub fn effective_35mm_focal(&self) -> Option<f32> {
         if let Some(f35) = self.focal_length_35mm_equiv
             && f35.is_finite()
@@ -129,11 +281,37 @@ impl PhotoMetadata {
         if let Some(f_phys) = self.focal_length_mm
             && f_phys.is_finite()
             && f_phys > 0.0
-            && is_known_full_frame_camera(self.camera_make.as_deref(), self.camera_model.as_deref())
+            && let Some(crop) = self.effective_crop_factor()
         {
-            return Some(f_phys);
+            return Some(f_phys * crop);
         }
         None
+    }
+
+    /// Computes real photographic scene exposure value `EV_100 = log2(N^2 / t) - log2(ISO / 100)`.
+    pub fn ev100(&self) -> Option<f32> {
+        let n = self.f_number.filter(|v| v.is_finite() && *v > 0.0)?;
+        let t = self.exposure_time_s.filter(|v| v.is_finite() && *v > 0.0)?;
+        let iso = self.iso.filter(|&v| v > 0)? as f32;
+        let ev = (n * n / t).log2() - (iso / 100.0).log2();
+        ev.is_finite().then_some(ev)
+    }
+
+    /// Estimates average scene luminance in `cd/m^2` from `EV_100` using ISO 2720 (`K = 12.5`).
+    pub fn estimated_scene_luminance_cd_m2(&self) -> Option<f32> {
+        self.ev100().map(|ev| 2.0_f32.powf(ev - 3.0))
+    }
+
+    /// Computes the taking camera's native geometric blur radius on a 35mm full-frame sensor
+    /// per diopter of raw scene defocus (`mm / D`), used for quadrature native blur subtraction:
+    /// `r_native_ff_mm = (f_35mm^2 / (2000 * (crop * N_source))) * |ΔD_raw|`.
+    pub fn native_blur_coc_mm_per_diopter(&self) -> Option<f32> {
+        let f35 = self.effective_35mm_focal()?;
+        let n_src = self.f_number.filter(|v| v.is_finite() && *v > 0.0)?;
+        let crop = self.effective_crop_factor()?;
+        let n_equiv = (n_src * crop).max(0.5);
+        let factor = (f35 * f35) / (2000.0 * n_equiv);
+        (factor.is_finite() && factor > 0.0).then_some(factor)
     }
 
     /// Derives the pinhole pixel focal length `f_px` for an image of `(width, height)` pixels
@@ -177,6 +355,48 @@ impl PhotoMetadata {
         } else {
             String::new()
         }
+    }
+
+    /// Returns a detailed exposure & sensor readout string, e.g.
+    /// `"50mm · f/1.8 · 1/250s · ISO 100 · EV 11.7 · FF"`.
+    pub fn detailed_telemetry(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(f) = self.effective_35mm_focal().or(self.focal_length_mm)
+            && f.is_finite()
+            && f > 0.0
+        {
+            parts.push(format!("{:.0}mm", f.round()));
+        }
+        if let Some(n) = self.f_number
+            && n.is_finite()
+            && n > 0.0
+        {
+            parts.push(format!("f/{n:.1}"));
+        }
+        if let Some(t) = self.exposure_time_s
+            && t.is_finite()
+            && t > 0.0
+        {
+            if t < 0.5 {
+                parts.push(format!("1/{:.0}s", (1.0 / t).round()));
+            } else {
+                parts.push(format!("{t:.1}s"));
+            }
+        }
+        if let Some(iso) = self.iso {
+            parts.push(format!("ISO {iso}"));
+        }
+        if let Some(ev) = self.ev100() {
+            parts.push(format!("EV {ev:.1}"));
+        }
+        if let Some(crop) = self.effective_crop_factor() {
+            if (crop - 1.0).abs() < 0.06 {
+                parts.push("FF".to_string());
+            } else {
+                parts.push(format!("{crop:.1}×"));
+            }
+        }
+        if parts.is_empty() { self.summary_badge() } else { parts.join(" · ") }
     }
 }
 
@@ -227,7 +447,16 @@ pub fn read_exif_metadata(path: &Path) -> PhotoMetadata {
 
     meta.camera_make = extract_string(&exif_data, Tag::Make);
     meta.camera_model = extract_string(&exif_data, Tag::Model);
+    meta.lens_make = extract_string(&exif_data, Tag::LensMake);
     meta.lens_model = extract_string(&exif_data, Tag::LensModel);
+    meta.lens_spec = extract_rational4(&exif_data, Tag::LensSpecification);
+    meta.subject_distance_m = extract_subject_distance(&exif_data);
+    meta.date_time_original = extract_string(&exif_data, Tag::DateTimeOriginal);
+    meta.date_time_digitized = extract_string(&exif_data, Tag::DateTimeDigitized);
+    meta.artist = extract_string(&exif_data, Tag::Artist);
+    meta.copyright = extract_string(&exif_data, Tag::Copyright);
+    meta.gps = extract_gps(&exif_data);
+    meta.sensor_crop_factor = meta.effective_crop_factor();
 
     if let Some(orient) = extract_u32(&exif_data, Tag::Orientation) {
         meta.orientation = Orientation::from_exif_u16(orient as u16);
@@ -279,6 +508,75 @@ fn extract_u32(exif_data: &exif::Exif, tag: Tag) -> Option<u32> {
 
 fn extract_positive_u32(exif_data: &exif::Exif, tag: Tag) -> Option<u32> {
     extract_u32(exif_data, tag).filter(|&v| v > 0)
+}
+
+fn extract_rational4(exif_data: &exif::Exif, tag: Tag) -> Option<[f32; 4]> {
+    let field = find_field(exif_data, tag)?;
+    if let Value::Rational(vals) = &field.value
+        && vals.len() >= 4
+    {
+        let mut out = [0.0_f32; 4];
+        for (i, r) in vals.iter().take(4).enumerate() {
+            if r.denom == 0 {
+                return None;
+            }
+            out[i] = r.to_f64() as f32;
+        }
+        return out.iter().all(|v| v.is_finite() && *v >= 0.0).then_some(out);
+    }
+    None
+}
+
+fn extract_subject_distance(exif_data: &exif::Exif) -> Option<f32> {
+    let field = find_field(exif_data, Tag::SubjectDistance)?;
+    if let Value::Rational(vals) = &field.value
+        && let Some(r) = vals.first()
+    {
+        // EXIF 2.32: numerator 0xFFFFFFFF indicates infinity, 0 indicates unknown.
+        if r.denom == 0 || r.num == 0 || r.num == u32::MAX {
+            return None;
+        }
+        let d = r.to_f64() as f32;
+        if d.is_finite() && (0.05..=500.0).contains(&d) {
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn extract_gps(exif_data: &exif::Exif) -> Option<GpsMetadata> {
+    let dms_to_deg = |tag: Tag| -> Option<f64> {
+        let field = find_field(exif_data, tag)?;
+        if let Value::Rational(vals) = &field.value
+            && vals.len() >= 3
+            && vals[0].denom != 0
+            && vals[1].denom != 0
+            && vals[2].denom != 0
+        {
+            let deg = vals[0].to_f64() + vals[1].to_f64() / 60.0 + vals[2].to_f64() / 3600.0;
+            return deg.is_finite().then_some(deg);
+        }
+        None
+    };
+
+    let mut lat = dms_to_deg(Tag::GPSLatitude)?;
+    let mut lon = dms_to_deg(Tag::GPSLongitude)?;
+    if let Some(r) = extract_string(exif_data, Tag::GPSLatitudeRef)
+        && r.to_ascii_uppercase().starts_with('S')
+    {
+        lat = -lat.abs();
+    }
+    if let Some(r) = extract_string(exif_data, Tag::GPSLongitudeRef)
+        && r.to_ascii_uppercase().starts_with('W')
+    {
+        lon = -lon.abs();
+    }
+    let altitude_m = extract_f32(exif_data, Tag::GPSAltitude).map(|a| {
+        let below = extract_u32(exif_data, Tag::GPSAltitudeRef).unwrap_or(0) == 1;
+        let v = f64::from(a).abs();
+        if below { -v } else { v }
+    });
+    Some(GpsMetadata { latitude_deg: lat, longitude_deg: lon, altitude_m })
 }
 
 fn extract_string(exif_data: &exif::Exif, tag: Tag) -> Option<String> {
@@ -376,6 +674,85 @@ fn contains_exact_word(haystack: &str, token: &str) -> bool {
         start = abs_start + 1;
     }
     false
+}
+
+/// Identifies sensor crop factor relative to 35mm full-frame (`1.0` = FF, `0.79` = 44×33 MF,
+/// `1.5` / `1.6` = APS-C, `2.0` = MFT, `2.7` = 1-inch) for common camera bodies when
+/// `FocalLengthIn35mmFilm` is omitted.
+pub fn known_camera_crop_factor(make: Option<&str>, model: Option<&str>) -> Option<f32> {
+    if is_known_full_frame_camera(make, model) {
+        return Some(1.0);
+    }
+    let model_raw = model?;
+    let make_up = make.unwrap_or("").to_ascii_uppercase();
+    let model_up = model_raw.to_ascii_uppercase();
+
+    // 44×33mm Medium Format (Fujifilm GFX, Hasselblad X1D / X2D / 907X)
+    if (make_up.contains("FUJI") && model_up.contains("GFX"))
+        || (make_up.contains("HASSELBLAD")
+            && ["X1D", "X2D", "907X", "CFV"].iter().any(|t| contains_model_token(&model_up, t)))
+    {
+        return Some(0.79);
+    }
+
+    // Sony APS-C (a6000..a6700, NEX, ZV-E10, FX30) & 1-inch (RX100, ZV-1)
+    if make_up.contains("SONY") || model_up.contains("ILCE-") || model_up.contains("ZV-") {
+        if ["ILCE-6", "ILCE-5", "NEX-", "ZV-E10", "ILME-FX30"].iter().any(|t| model_up.contains(t)) {
+            return Some(1.52);
+        }
+        if ["DSC-RX100", "DSC-RX10", "ZV-1"].iter().any(|t| model_up.contains(t)) {
+            return Some(2.72);
+        }
+    }
+
+    // Fujifilm X-series APS-C (X-T, X-H, X-Pro, X-E, X-S, X-M, X100)
+    if (make_up.contains("FUJI") || model_up.starts_with("X-"))
+        && ["X-T", "X-H", "X-PRO", "X-E", "X-S", "X-M", "X100"].iter().any(|t| model_up.contains(t))
+    {
+        return Some(1.52);
+    }
+
+    // Canon APS-C (1.6×: R7, R10, R50, R100, M-series, 7D, 70D–90D, Rebel/xx0D) & 1-inch G7X/G5X
+    if make_up.contains("CANON") || model_up.contains("EOS") {
+        if [
+            "EOS R7", "EOS R10", "EOS R50", "EOS R100", "EOS M", "EOS 7D", "EOS 70D", "EOS 77D", "EOS 80D", "EOS 90D",
+            "REBEL", "EOS 200D", "EOS 250D", "EOS 750D", "EOS 800D", "EOS 850D",
+        ]
+        .iter()
+        .any(|t| contains_model_token(&model_up, t))
+        {
+            return Some(1.61);
+        }
+        if ["G7 X", "G5 X", "G9 X"].iter().any(|t| model_up.contains(t)) {
+            return Some(2.72);
+        }
+    }
+
+    // Nikon APS-C DX (Z 30 / Z 50 / Z fc / D3xxx / D5xxx / D7xxx / D500)
+    if (make_up.contains("NIKON") || model_up.starts_with("NIKON "))
+        && ["Z 30", "Z30", "Z 50", "Z50", "Z FC", "ZFC", "D500", "D7500", "D7200", "D7100", "D5600", "D3500"]
+            .iter()
+            .any(|t| contains_model_token(&model_up, t))
+    {
+        return Some(1.52);
+    }
+
+    // Ricoh GR III / GR IIIx APS-C
+    if make_up.contains("RICOH") && model_up.contains("GR III") {
+        return Some(1.52);
+    }
+
+    // Micro Four Thirds (2.0×: Olympus / OM System / Panasonic GH, G9, GX, GM, GF)
+    if make_up.contains("OLYMPUS")
+        || make_up.contains("OM DIGITAL")
+        || make_up.contains("OM SYSTEM")
+        || (make_up.contains("PANASONIC")
+            && ["DC-GH", "DMC-GH", "DC-G9", "DMC-GX", "DC-GX"].iter().any(|t| model_up.contains(t)))
+    {
+        return Some(2.0);
+    }
+
+    None
 }
 
 /// Identifies common 35mm full-frame digital camera bodies so `effective_35mm_focal()` can use

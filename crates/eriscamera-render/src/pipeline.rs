@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use eriscamera_depth::{DepthMap, DistanceMapping};
+use eriscamera_film::{FilmGpuPackage, FilmGrainGpuParams, FilmShaderHeaderUniforms};
 use eriscamera_image::{ColorSpace, LinearRgbImage, ToneMapCurve};
 use eriscamera_optics::LensPsfAtlas;
 use half::f16;
@@ -32,7 +33,7 @@ struct CocPrepUniformsGpu {
     focus_count: u32,
     field_curvature: f32,
     material_blur_mm: f32,
-    _pad2: f32,
+    native_coc_mm_per_diopter: f32,
     focus_planes: [[f32; 4]; 4],
 }
 
@@ -113,14 +114,44 @@ struct OpticalPostUniformsGpu {
     material_tint_r: f32,
     material_tint_g: f32,
     material_tint_b: f32,
-    _pad_post0: f32,
+    linear_passthrough: u32,
 
     material_scatter_r: f32,
     material_scatter_g: f32,
     material_scatter_b: f32,
-    _pad_post1: f32,
+    compensate_taking_lens: u32,
 
     focus_planes: [[f32; 4]; 4],
+    native_vignette_k: [f32; 4],
+    native_distortion_k: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct FilmPassUniformsGpu {
+    width: u32,
+    height: u32,
+    half_w: u32,
+    half_h: u32,
+
+    view_mode: u32,
+    dst_color_space: u32,
+    seed: u32,
+    lut_size: u32,
+
+    split_x: f32,
+    halation_bins: u32,
+    _pad0: u32,
+    _pad1: u32,
+
+    lut_shaper: [f32; 4],
+    halation_energy_and_radius_mm: [f32; 4],
+    irradiation_sigma_and_sensor_mm: [f32; 4],
+
+    grain_crystal_and_sensor: [f32; 4],
+    grain_amp_and_chroma: [f32; 4],
+    grain_env_and_clump: [f32; 4],
+    grain_morph_mono_rms_scale: [f32; 4],
 }
 
 #[repr(C)]
@@ -143,8 +174,19 @@ struct PresentUniformsGpu {
 const _: () = assert!(std::mem::size_of::<CocPrepUniformsGpu>() == 128);
 const _: () = assert!(std::mem::size_of::<BokehUniformsGpu>() == 32);
 const _: () = assert!(std::mem::size_of::<GlareUniformsGpu>() == 32);
-const _: () = assert!(std::mem::size_of::<OpticalPostUniformsGpu>() == 240);
+const _: () = assert!(std::mem::size_of::<OpticalPostUniformsGpu>() == 272);
+const _: () = assert!(std::mem::size_of::<FilmPassUniformsGpu>() == 160);
 const _: () = assert!(std::mem::size_of::<PresentUniformsGpu>() == 48);
+
+struct GpuFilmState {
+    cache_key: u64,
+    lut_size: u32,
+    halation_bins: u32,
+    header: FilmShaderHeaderUniforms,
+    grain: FilmGrainGpuParams,
+    buf_lut: wgpu::Buffer,
+    buf_halation: wgpu::Buffer,
+}
 
 struct PhotoGpuTargets {
     width: u32,
@@ -153,6 +195,8 @@ struct PhotoGpuTargets {
     tile_h: u32,
     glare_w: u32,
     glare_h: u32,
+    film_half_w: u32,
+    film_half_h: u32,
 
     src_hdr_tex: wgpu::Texture,
     src_hdr_view: wgpu::TextureView,
@@ -181,6 +225,11 @@ struct PhotoGpuTargets {
 
     linear_out_tex: wgpu::Texture,
     linear_out_view: wgpu::TextureView,
+    #[allow(dead_code)]
+    film_half_tex: wgpu::Texture,
+    film_half_view: wgpu::TextureView,
+    film_out_tex: wgpu::Texture,
+    film_out_view: wgpu::TextureView,
     display_rgba8_tex: wgpu::Texture,
     display_rgba8_view: wgpu::TextureView,
 
@@ -191,6 +240,7 @@ struct PhotoGpuTargets {
     bg_glare_extract: wgpu::BindGroup,
     bg_glare_blur_h: wgpu::BindGroup,
     bg_glare_blur_v: wgpu::BindGroup,
+    bg_film_downsample: wgpu::BindGroup,
     bg_present: wgpu::BindGroup,
 }
 
@@ -227,6 +277,8 @@ pub struct OpticalRenderer {
     bgl_psf_bokeh: wgpu::BindGroupLayout,
     bgl_glare: wgpu::BindGroupLayout,
     bgl_optical_post: wgpu::BindGroupLayout,
+    bgl_film_downsample: wgpu::BindGroupLayout,
+    bgl_film_emulsion: wgpu::BindGroupLayout,
     bgl_present: wgpu::BindGroupLayout,
 
     // Compute pipelines
@@ -239,6 +291,8 @@ pub struct OpticalRenderer {
     pipe_glare_blur_h: wgpu::ComputePipeline,
     pipe_glare_blur_v: wgpu::ComputePipeline,
     pipe_optical_post: wgpu::ComputePipeline,
+    pipe_film_downsample: wgpu::ComputePipeline,
+    pipe_film_emulsion: wgpu::ComputePipeline,
 
     // Presentation shader & layout (surface pipelines are compiled per-surface format)
     present_shader: wgpu::ShaderModule,
@@ -249,6 +303,7 @@ pub struct OpticalRenderer {
     buf_bokeh_uniforms: wgpu::Buffer,
     buf_glare_uniforms: wgpu::Buffer,
     buf_post_uniforms: wgpu::Buffer,
+    buf_film_uniforms: wgpu::Buffer,
     buf_present_uniforms: wgpu::Buffer,
 
     // Optional hardware timestamp query resources
@@ -266,6 +321,11 @@ pub struct OpticalRenderer {
     psf_atlas: GpuPsfAtlas,
     distortion_curve_cpu: Vec<f32>,
     atlas_bgs: Option<AtlasDependentBindGroups>,
+
+    // Cached ray-traced film emulsion package & bind group
+    film_state: Option<GpuFilmState>,
+    film_bg: Option<(u64, wgpu::BindGroup)>,
+    last_frame_used_film: bool,
 
     // Optional top lens banner composited directly above the photo during presentation
     banner_tex: wgpu::Texture,
@@ -493,6 +553,7 @@ impl OpticalRenderer {
             let targets = self.allocate_photo_targets(w, h);
             self.targets = Some(targets);
             self.atlas_bgs = None;
+            self.film_bg = None;
         }
 
         // Pack linear HDR RGB into Rgba16Float (`f16` holds up to 65504.0 with 10-bit precision).
@@ -537,6 +598,50 @@ impl OpticalRenderer {
         self.photo_id = Some(id);
 
         Ok(())
+    }
+
+    /// Uploads (or clears) a ray-traced [`FilmGpuPackage`] containing the baked 3D photochemical
+    /// LUT, 64-bin Monte-Carlo Fresnel/TIR halation PSF, Mie irradiation sigmas, and physical
+    /// silver-halide / dye-cloud grain uniforms. Cached by `package_hash()`.
+    pub fn upload_film_package(&mut self, package: Option<&FilmGpuPackage>) {
+        let Some(pkg) = package else {
+            self.film_state = None;
+            self.film_bg = None;
+            return;
+        };
+        let key = pkg.package_hash();
+        if self.film_state.as_ref().is_some_and(|s| s.cache_key == key) {
+            return;
+        }
+        let lut_bytes = pkg.lut_bytes();
+        let hal_bytes = pkg.halation_profile_bytes();
+
+        let buf_lut = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("film_3d_lut_buf"),
+            size: lut_bytes.len().max(16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&buf_lut, 0, lut_bytes);
+
+        let buf_halation = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("film_halation_profile_buf"),
+            size: hal_bytes.len().max(16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&buf_halation, 0, hal_bytes);
+
+        self.film_state = Some(GpuFilmState {
+            cache_key: key,
+            lut_size: pkg.lut_size,
+            halation_bins: pkg.halation_samples,
+            header: pkg.shader_header_uniforms(),
+            grain: pkg.grain_params,
+            buf_lut,
+            buf_halation,
+        });
+        self.film_bg = None;
     }
 
     /// Uploads a ray-traced [`LensPsfAtlas`] to GPU memory, skipping re-upload if the atlas's
@@ -672,11 +777,13 @@ impl OpticalRenderer {
             mapped_at_creation: false,
         });
 
+        let linear_readback_tex =
+            if self.last_frame_used_film { &targets.film_out_tex } else { &targets.linear_out_tex };
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("readback_encoder") });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &targets.linear_out_tex,
+                texture: linear_readback_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -851,6 +958,10 @@ impl OpticalRenderer {
             label: Some("optical_post_wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/optical_post.wgsl").into()),
         });
+        let film_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("film_emulsion_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/film_emulsion.wgsl").into()),
+        });
         let present_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("present_wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/present.wgsl").into()),
@@ -926,6 +1037,29 @@ impl OpticalRenderer {
             ],
         });
 
+        let bgl_film_downsample = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_film_downsample"),
+            entries: &[
+                uniform_bgl_entry(0, wgpu::ShaderStages::COMPUTE),
+                tex2d_bgl_entry(1, wgpu::ShaderStages::COMPUTE, false),
+                storage_tex2d_bgl_entry(8, wgpu::TextureFormat::Rgba16Float),
+            ],
+        });
+
+        let bgl_film_emulsion = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_film_emulsion"),
+            entries: &[
+                uniform_bgl_entry(0, wgpu::ShaderStages::COMPUTE),
+                tex2d_bgl_entry(1, wgpu::ShaderStages::COMPUTE, false),
+                tex2d_bgl_entry(2, wgpu::ShaderStages::COMPUTE, true),
+                sampler_bgl_entry(3, wgpu::ShaderStages::COMPUTE),
+                storage_ro_bgl_entry(4, wgpu::ShaderStages::COMPUTE),
+                storage_ro_bgl_entry(5, wgpu::ShaderStages::COMPUTE),
+                storage_tex2d_bgl_entry(6, wgpu::TextureFormat::Rgba32Float),
+                storage_tex2d_bgl_entry(7, wgpu::TextureFormat::Rgba8Unorm),
+            ],
+        });
+
         let bgl_present = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bgl_present"),
             entries: &[
@@ -955,6 +1089,20 @@ impl OpticalRenderer {
             create_compute_pipeline(&device, "pipe_glare_blur_v", &bgl_glare, &glare_shader, "glare_blur_v_main");
         let pipe_optical_post =
             create_compute_pipeline(&device, "pipe_optical_post", &bgl_optical_post, &post_shader, "optical_post_main");
+        let pipe_film_downsample = create_compute_pipeline(
+            &device,
+            "pipe_film_downsample",
+            &bgl_film_downsample,
+            &film_shader,
+            "film_downsample_main",
+        );
+        let pipe_film_emulsion = create_compute_pipeline(
+            &device,
+            "pipe_film_emulsion",
+            &bgl_film_emulsion,
+            &film_shader,
+            "film_emulsion_main",
+        );
 
         let present_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("present_pipeline_layout"),
@@ -967,6 +1115,7 @@ impl OpticalRenderer {
         let buf_bokeh_uniforms = create_uniform_buffer::<BokehUniformsGpu>(&device, "buf_bokeh_uniforms");
         let buf_glare_uniforms = create_uniform_buffer::<GlareUniformsGpu>(&device, "buf_glare_uniforms");
         let buf_post_uniforms = create_uniform_buffer::<OpticalPostUniformsGpu>(&device, "buf_post_uniforms");
+        let buf_film_uniforms = create_uniform_buffer::<FilmPassUniformsGpu>(&device, "buf_film_uniforms");
         let buf_present_uniforms = create_uniform_buffer::<PresentUniformsGpu>(&device, "buf_present_uniforms");
 
         // Optional GPU timestamp query resources.
@@ -1032,6 +1181,8 @@ impl OpticalRenderer {
             bgl_psf_bokeh,
             bgl_glare,
             bgl_optical_post,
+            bgl_film_downsample,
+            bgl_film_emulsion,
             bgl_present,
             pipe_coc_prep,
             pipe_fg_reduce,
@@ -1042,12 +1193,15 @@ impl OpticalRenderer {
             pipe_glare_blur_h,
             pipe_glare_blur_v,
             pipe_optical_post,
+            pipe_film_downsample,
+            pipe_film_emulsion,
             present_shader,
             present_pipeline_layout,
             buf_coc_uniforms,
             buf_bokeh_uniforms,
             buf_glare_uniforms,
             buf_post_uniforms,
+            buf_film_uniforms,
             buf_present_uniforms,
             timestamps,
             photo_id: None,
@@ -1059,6 +1213,9 @@ impl OpticalRenderer {
             psf_atlas,
             distortion_curve_cpu: vec![0.0, 0.0],
             atlas_bgs: None,
+            film_state: None,
+            film_bg: None,
+            last_frame_used_film: false,
             banner_tex,
             banner_view,
             banner_dims: (1, 1),
@@ -1071,6 +1228,8 @@ impl OpticalRenderer {
         let tile_h = h.div_ceil(8).max(1);
         let glare_w = (w / 4).max(1);
         let glare_h = (h / 4).max(1);
+        let film_half_w = (w / 2).max(1);
+        let film_half_h = (h / 2).max(1);
 
         let src_hdr_tex = create_tex2d(
             &self.device,
@@ -1158,9 +1317,29 @@ impl OpticalRenderer {
             w,
             h,
             wgpu::TextureFormat::Rgba32Float,
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         );
         let linear_out_view = linear_out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let film_half_tex = create_tex2d(
+            &self.device,
+            "film_half_tex",
+            film_half_w,
+            film_half_h,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let film_half_view = film_half_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let film_out_tex = create_tex2d(
+            &self.device,
+            "film_out_tex",
+            w,
+            h,
+            wgpu::TextureFormat::Rgba32Float,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        );
+        let film_out_view = film_out_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let display_rgba8_tex = create_tex2d(
             &self.device,
@@ -1231,6 +1410,16 @@ impl OpticalRenderer {
             ],
         });
 
+        let bg_film_downsample = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_film_downsample"),
+            layout: &self.bgl_film_downsample,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.buf_film_uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&linear_out_view) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&film_half_view) },
+            ],
+        });
+
         let bg_present = create_present_bind_group(
             &self.device,
             &self.bgl_present,
@@ -1247,6 +1436,8 @@ impl OpticalRenderer {
             tile_h,
             glare_w,
             glare_h,
+            film_half_w,
+            film_half_h,
             src_hdr_tex,
             src_hdr_view,
             depth_tex,
@@ -1263,6 +1454,10 @@ impl OpticalRenderer {
             glare_b_tex,
             linear_out_tex,
             linear_out_view,
+            film_half_tex,
+            film_half_view,
+            film_out_tex,
+            film_out_view,
             display_rgba8_tex,
             display_rgba8_view,
             bg_fg_reduce,
@@ -1271,6 +1466,7 @@ impl OpticalRenderer {
             bg_glare_extract,
             bg_glare_blur_h,
             bg_glare_blur_v,
+            bg_film_downsample,
             bg_present,
         }
     }
@@ -1361,12 +1557,56 @@ impl OpticalRenderer {
         Ok(())
     }
 
+    fn ensure_film_bind_group(&mut self) {
+        let (Some(targets), Some(film)) = (self.targets.as_ref(), self.film_state.as_ref()) else {
+            return;
+        };
+        if self.film_bg.as_ref().is_some_and(|(k, _)| *k == film.cache_key) {
+            return;
+        }
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_film_emulsion"),
+            layout: &self.bgl_film_emulsion,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.buf_film_uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&targets.linear_out_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&targets.film_half_view),
+                },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: film.buf_lut.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: film.buf_halation.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&targets.film_out_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&targets.display_rgba8_view),
+                },
+            ],
+        });
+        self.film_bg = Some((film.cache_key, bg));
+    }
+
     fn encode_and_submit_pipeline(
         &mut self,
         params: &RenderParams,
         record_timestamps: bool,
     ) -> Result<(u32, u32), RenderError> {
         self.ensure_atlas_bind_groups()?;
+        let run_film = params.film_enabled
+            && !params.linear_passthrough
+            && self.film_state.is_some()
+            && matches!(params.view_mode, ViewMode::Rendered | ViewMode::SplitCompare { .. });
+        if run_film {
+            self.ensure_film_bind_group();
+        }
+        self.last_frame_used_film = run_film;
 
         let targets = self.targets.as_ref().expect("targets guaranteed by ensure_atlas_bind_groups");
         let atlas_bgs = self.atlas_bgs.as_ref().expect("atlas_bgs guaranteed");
@@ -1441,6 +1681,19 @@ impl OpticalRenderer {
         let effective_material_scatter =
             if use_realistic_materials { self.psf_atlas.material_scatter_tint_rgb() } else { [1.0, 1.0, 1.0] };
 
+        let native_coc_mm_per_diopter = if params.subtract_native_blur
+            && !skip_optics
+            && params.source_f_number.is_finite()
+            && params.source_f_number > 0.0
+            && params.source_crop_factor.is_finite()
+            && params.source_crop_factor > 0.0
+        {
+            let n_equiv = (params.source_f_number * params.source_crop_factor).max(0.5);
+            ((source_f * source_f) / (2000.0 * n_equiv)).clamp(0.0, 20.0)
+        } else {
+            0.0
+        };
+
         let coc_u = CocPrepUniformsGpu {
             width: w,
             height: h,
@@ -1457,7 +1710,7 @@ impl OpticalRenderer {
             focus_count,
             field_curvature,
             material_blur_mm: effective_material_blur_mm,
-            _pad2: 0.0,
+            native_coc_mm_per_diopter,
             focus_planes,
         };
         let bokeh_u = BokehUniformsGpu {
@@ -1521,7 +1774,9 @@ impl OpticalRenderer {
                 .clamp(0.0, 2.0)
         };
         let rolloff = params.character.highlight_rolloff.clamp(0.0, 1.0);
-        let grain_str = params.character.grain_strength.clamp(0.0, 1.0);
+        // When physical film emulsion is active, Pass 5 applies format-scaled silver-halide /
+        // dye-cloud grain so Pass 4 suppresses generic digital sensor grain.
+        let grain_str = if run_film { 0.0 } else { params.character.grain_strength.clamp(0.0, 1.0) };
         let grain_sz = params.character.grain_size.clamp(0.5, 3.0);
         let mc_str = params.character.micro_contrast_strength.clamp(0.0, 1.5);
         let mc_power = (1.0 + (params.lens_character.micro_contrast - 1.0) * mc_str).clamp(0.65, 1.45);
@@ -1560,6 +1815,15 @@ impl OpticalRenderer {
         let sc_norm = raw_spin.hypot(raw_charge);
         let (field_warp_spin, field_warp_charge) =
             if sc_norm > 1.0 { (raw_spin / sc_norm, raw_charge / sc_norm) } else { (raw_spin, raw_charge) };
+
+        let sanitize_k4 = |arr: [f32; 4]| -> [f32; 4] {
+            [
+                if arr[0].is_finite() { arr[0] } else { 0.0 },
+                if arr[1].is_finite() { arr[1] } else { 0.0 },
+                if arr[2].is_finite() { arr[2] } else { 0.0 },
+                if arr[3].is_finite() { arr[3] } else { 0.0 },
+            ]
+        };
 
         let post_u = OpticalPostUniformsGpu {
             width: w,
@@ -1601,18 +1865,45 @@ impl OpticalRenderer {
             material_tint_r: effective_material_tint[0],
             material_tint_g: effective_material_tint[1],
             material_tint_b: effective_material_tint[2],
-            _pad_post0: 0.0,
+            linear_passthrough: u32::from(params.linear_passthrough),
             material_scatter_r: effective_material_scatter[0],
             material_scatter_g: effective_material_scatter[1],
             material_scatter_b: effective_material_scatter[2],
-            _pad_post1: 0.0,
+            compensate_taking_lens: u32::from(params.compensate_taking_lens),
             focus_planes,
+            native_vignette_k: sanitize_k4(params.native_vignette_k),
+            native_distortion_k: sanitize_k4(params.native_distortion_k),
         };
 
         self.queue.write_buffer(&self.buf_coc_uniforms, 0, bytemuck::bytes_of(&coc_u));
         self.queue.write_buffer(&self.buf_bokeh_uniforms, 0, bytemuck::bytes_of(&bokeh_u));
         self.queue.write_buffer(&self.buf_glare_uniforms, 0, bytemuck::bytes_of(&glare_u));
         self.queue.write_buffer(&self.buf_post_uniforms, 0, bytemuck::bytes_of(&post_u));
+
+        if run_film && let Some(film) = self.film_state.as_ref() {
+            let film_u = FilmPassUniformsGpu {
+                width: w,
+                height: h,
+                half_w: targets.film_half_w,
+                half_h: targets.film_half_h,
+                view_mode: view_mode_id,
+                dst_color_space: dst_cs_id,
+                seed: params.seed,
+                lut_size: film.lut_size,
+                split_x,
+                halation_bins: film.halation_bins,
+                _pad0: 0,
+                _pad1: 0,
+                lut_shaper: film.header.lut_shaper,
+                halation_energy_and_radius_mm: film.header.halation_energy_and_radius_mm,
+                irradiation_sigma_and_sensor_mm: film.header.irradiation_sigma_and_sensor_mm,
+                grain_crystal_and_sensor: film.grain.crystal_size_norm_and_sensor_mm,
+                grain_amp_and_chroma: film.grain.amplitude_rgb_and_chroma,
+                grain_env_and_clump: film.grain.envelope_and_clumping,
+                grain_morph_mono_rms_scale: film.grain.morphology_mono_rms_scale,
+            };
+            self.queue.write_buffer(&self.buf_film_uniforms, 0, bytemuck::bytes_of(&film_u));
+        }
 
         let mut encoder = self
             .device
@@ -1694,15 +1985,48 @@ impl OpticalRenderer {
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("pass_optical_post"),
-                timestamp_writes: ts_ref.map(|ts| wgpu::ComputePassTimestampWrites {
-                    query_set: &ts.query_set,
-                    beginning_of_pass_write_index: None,
-                    end_of_pass_write_index: Some(3),
-                }),
+                timestamp_writes: if run_film {
+                    None
+                } else {
+                    ts_ref.map(|ts| wgpu::ComputePassTimestampWrites {
+                        query_set: &ts.query_set,
+                        beginning_of_pass_write_index: None,
+                        end_of_pass_write_index: Some(3),
+                    })
+                },
             });
             cpass.set_pipeline(&self.pipe_optical_post);
             cpass.set_bind_group(0, &atlas_bgs.bg_optical_post, &[]);
             cpass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        // Pass 5: Physically-simulated, ray-traced film emulsion (Mie irradiation, Fresnel+TIR
+        // halation, 33^3 log-shaper photochemical 3D LUT, and format-scaled dye-cloud grain).
+        if run_film && let Some((_, film_bg)) = self.film_bg.as_ref() {
+            let half_wg_x = targets.film_half_w.div_ceil(8);
+            let half_wg_y = targets.film_half_h.div_ceil(8);
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pass_film_downsample"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.pipe_film_downsample);
+                cpass.set_bind_group(0, &targets.bg_film_downsample, &[]);
+                cpass.dispatch_workgroups(half_wg_x, half_wg_y, 1);
+            }
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pass_film_emulsion"),
+                    timestamp_writes: ts_ref.map(|ts| wgpu::ComputePassTimestampWrites {
+                        query_set: &ts.query_set,
+                        beginning_of_pass_write_index: None,
+                        end_of_pass_write_index: Some(3),
+                    }),
+                });
+                cpass.set_pipeline(&self.pipe_film_emulsion);
+                cpass.set_bind_group(0, film_bg, &[]);
+                cpass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
         }
 
         if let Some(ts) = ts_ref {

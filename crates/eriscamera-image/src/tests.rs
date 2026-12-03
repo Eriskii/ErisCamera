@@ -60,8 +60,9 @@ fn make_hdr_test_photo(width: u32, height: u32) -> DecodedPhoto {
         orientation: Orientation::Normal,
         is_raw: true,
         format_label: "RAW".to_string(),
+        ..PhotoMetadata::default()
     };
-    DecodedPhoto { image: img, metadata }
+    DecodedPhoto { image: img, metadata, embedded_depth: None }
 }
 
 #[test]
@@ -300,16 +301,17 @@ fn photo_metadata_focal_length_px_full_frame_and_summary_badge() {
     assert!((sony_ff.focal_length_px(3600, 2400).unwrap() - 8500.0).abs() < 1e-3);
     assert_eq!(sony_ff.summary_badge(), "85mm · f/1.40");
 
-    // APS-C bodies (Canon EOS R7 / R50, Nikon D50 / D500 / Z50 / Zfc) must NOT false-positive as full-frame.
-    for (make, model) in [
-        ("Canon", "Canon EOS R7"),
-        ("Canon", "Canon EOS R50"),
-        ("Canon", "Canon EOS R10"),
-        ("NIKON CORPORATION", "NIKON D50"),
-        ("NIKON CORPORATION", "NIKON D500"),
-        ("NIKON CORPORATION", "NIKON Z 50"),
-        ("NIKON CORPORATION", "NIKON Z fc"),
-        ("FUJIFILM", "X-T5"),
+    // APS-C bodies must NOT false-positive as full-frame (1.0×): known APS-C bodies derive
+    // their true 1.52× / 1.61× crop factor, while unknown bodies return None.
+    for (make, model, expected_crop) in [
+        ("Canon", "Canon EOS R7", Some(1.61)),
+        ("Canon", "Canon EOS R50", Some(1.61)),
+        ("Canon", "Canon EOS R10", Some(1.61)),
+        ("NIKON CORPORATION", "NIKON D50", None),
+        ("NIKON CORPORATION", "NIKON D500", Some(1.52)),
+        ("NIKON CORPORATION", "NIKON Z 50", Some(1.52)),
+        ("NIKON CORPORATION", "NIKON Z fc", Some(1.52)),
+        ("FUJIFILM", "X-T5", Some(1.52)),
     ] {
         let apsc = PhotoMetadata {
             focal_length_mm: Some(35.0),
@@ -318,7 +320,11 @@ fn photo_metadata_focal_length_px_full_frame_and_summary_badge() {
             camera_model: Some(model.into()),
             ..PhotoMetadata::default()
         };
-        assert_eq!(apsc.effective_35mm_focal(), None, "{make} {model} falsely detected as full-frame");
+        assert_eq!(apsc.effective_crop_factor(), expected_crop, "{make} {model} crop mismatch");
+        match expected_crop {
+            Some(c) => assert!((apsc.effective_35mm_focal().unwrap() - 35.0 * c).abs() < 0.05),
+            None => assert_eq!(apsc.effective_35mm_focal(), None),
+        }
     }
 
     // Summary badge formatting edge cases.
@@ -441,6 +447,7 @@ fn read_exif_metadata_and_load_photo_applies_orientation_on_real_exif_jpeg() {
         target_color_space: ColorSpace::LinearSrgb,
         sdr_highlight_expansion: 0.0,
         exposure_bias_ev: 0.0,
+        ..DecodeOptions::default()
     };
     let loaded = load_photo(&exif_jpg, &opts).expect("load exif jpeg");
     assert_eq!((loaded.image.width, loaded.image.height), (8, 16));
@@ -555,6 +562,7 @@ fn export_and_reload_round_trip_png8_png16_jpeg_tiff16() {
         target_color_space: ColorSpace::LinearSrgb,
         sdr_highlight_expansion: 0.0,
         exposure_bias_ev: 0.0,
+        ..DecodeOptions::default()
     };
 
     // PNG 8-bit round-trip.
@@ -573,6 +581,7 @@ fn export_and_reload_round_trip_png8_png16_jpeg_tiff16() {
         target_color_space: ColorSpace::LinearSrgb,
         sdr_highlight_expansion: 1.0,
         exposure_bias_ev: 0.0,
+        ..DecodeOptions::default()
     };
     let expanded8 = load_photo(&png8_path, &reload_expand).expect("reload png8 with expansion");
     let corner_white = expanded8.image.get(w - 1, h - 1);
@@ -981,6 +990,316 @@ fn macos_imageio_preserves_pure_white_and_sunlit_neutrals_in_srgb_and_p3() {
             }
         }
     }
+}
+
+#[test]
+fn linear_dng_16_and_float32_and_tiff32_hdr_round_trip() {
+    let dir = TempDir::new("linear_dng_rt");
+
+    // 256x192 HDR linear scene (above Apple RawCamera minimum sensor size) with midtones AND specular peak > 6.0 linear.
+    let w = 256u32;
+    let h = 192u32;
+    let mut img = LinearRgbImage::zeros(w, h, ColorSpace::LinearDisplayP3);
+    for y in 0..h {
+        for x in 0..w {
+            let mut rgb = [0.18 + 0.45 * (x as f32 / (w - 1) as f32), 0.22 + 0.35 * (y as f32 / (h - 1) as f32), 0.14];
+            if (96..160).contains(&x) && (64..128).contains(&y) {
+                rgb = [6.4, 3.2, 1.1];
+            }
+            img.set(x, y, rgb);
+        }
+    }
+
+    let meta = ExportMetadata::from_source(
+        PhotoMetadata {
+            width: w,
+            height: h,
+            focal_length_mm: Some(50.0),
+            focal_length_35mm_equiv: Some(50.0),
+            f_number: Some(1.4),
+            exposure_time_s: Some(1.0 / 500.0),
+            iso: Some(100),
+            camera_make: Some("Leica".into()),
+            camera_model: Some("M11".into()),
+            lens_model: Some("Summilux-M 50mm f/1.4".into()),
+            is_raw: true,
+            format_label: "DNG".into(),
+            ..PhotoMetadata::default()
+        },
+        None,
+        Some("Emulated via ErisCamera: Noctilux 50mm f/0.95".into()),
+    );
+
+    // 1. Linear DNG 16-bit (automatic BaselineExposure headroom scaling for peak 6.4 -> +3.0 EV!).
+    let dng16_path = dir.file("hdr_linear_16.dng");
+    export_image_with_metadata(
+        &dng16_path,
+        &img,
+        ExportFormat::Dng16,
+        ToneMapCurve::AgX, // Must be ignored for Linear DNG!
+        1.0,
+        ColorSpace::LinearDisplayP3,
+        Some(&meta),
+    )
+    .expect("export Linear DNG 16-bit");
+    assert!((read_dng_baseline_exposure(&dng16_path).unwrap_or(0.0) - 3.0).abs() < 1e-3);
+
+    let opts_lin = DecodeOptions {
+        target_color_space: ColorSpace::LinearDisplayP3,
+        sdr_highlight_expansion: 0.0,
+        exposure_bias_ev: 0.0,
+        raw_decode_mode: RawDecodeMode::LinearPassThrough,
+    };
+    let loaded16 = load_photo(&dng16_path, &opts_lin).expect("reload Linear DNG 16-bit");
+    assert_eq!((loaded16.image.width, loaded16.image.height), (w, h));
+    assert!(loaded16.metadata.is_raw);
+    assert!(loaded16.metadata.raw_color_profile.as_ref().is_some_and(|p| p.linear_passthrough_decoded));
+    let err_mid16 = {
+        let a = img.get(4, 4);
+        let b = loaded16.image.get(4, 4);
+        (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+    };
+    let peak16 = loaded16.image.get(128, 96);
+    assert!(err_mid16 < 0.015, "Linear DNG16 midtone color drift too large: {err_mid16}");
+    assert!(
+        (peak16[0] - 6.4).abs() < 0.08 && (peak16[1] - 3.2).abs() < 0.08 && (peak16[2] - 1.1).abs() < 0.08,
+        "Linear DNG16 HDR peak failed to round-trip unclipped: {peak16:?}"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        // Also verify Apple's own ImageIO RAW decoder accepts our Linear DNG 1.4 cleanly!
+        let apple_dng = decode_with_imageio(&dng16_path, ColorSpace::LinearDisplayP3)
+            .expect("Apple ImageIO must decode ErisCamera Linear DNG 1.4");
+        assert_eq!((apple_dng.width, apple_dng.height), (w, h));
+        let apple_mid = apple_dng.get(4, 4);
+        assert!(apple_mid[0] > 0.05 && apple_mid[1] > 0.05 && apple_mid[2] > 0.03, "Apple DNG midtone: {apple_mid:?}");
+    }
+
+    // 2. Linear DNG 32-bit Float (exact IEEE f32 samples).
+    let dng32_path = dir.file("hdr_linear_32f.dng");
+    export_image_with_metadata(
+        &dng32_path,
+        &img,
+        ExportFormat::DngFloat32,
+        ToneMapCurve::AgX,
+        1.0,
+        ColorSpace::LinearDisplayP3,
+        Some(&meta),
+    )
+    .expect("export Linear DNG 32-bit float");
+    let loaded32 = load_photo(&dng32_path, &opts_lin).expect("reload Linear DNG 32-bit float");
+    let peak32 = loaded32.image.get(128, 96);
+    assert!(
+        (peak32[0] - 6.4).abs() < 0.08 && (peak32[1] - 3.2).abs() < 0.08,
+        "Linear DNG32F HDR peak failed to round-trip unclipped: {peak32:?}"
+    );
+
+    // 3. 32-bit Float Linear TIFF (unclipped HDR).
+    let tiff32_path = dir.file("hdr_linear_32f.tiff");
+    export_image_with_metadata(
+        &tiff32_path,
+        &img.to_color_space(ColorSpace::LinearSrgb),
+        ExportFormat::Tiff32Float,
+        ToneMapCurve::AgX,
+        1.0,
+        ColorSpace::LinearSrgb,
+        Some(&meta),
+    )
+    .expect("export TIFF32Float");
+    let loaded_t32 =
+        load_photo(&tiff32_path, &DecodeOptions { target_color_space: ColorSpace::LinearSrgb, ..opts_lin })
+            .expect("reload TIFF32Float");
+    let srgb_peak = img.to_color_space(ColorSpace::LinearSrgb).get(128, 96);
+    let t32_peak = loaded_t32.image.get(128, 96);
+    assert!(
+        (t32_peak[0] - srgb_peak[0]).abs() < 0.05,
+        "TIFF32Float HDR peak clipped: expected {srgb_peak:?}, got {t32_peak:?}"
+    );
+}
+
+#[test]
+fn exif_and_gps_passthrough_across_all_export_formats() {
+    let dir = TempDir::new("exif_passthrough");
+    let img = LinearRgbImage::from_pixels(24, 16, vec![[0.25, 0.35, 0.45]; 24 * 16], ColorSpace::LinearSrgb);
+
+    let source_meta = PhotoMetadata {
+        width: 24,
+        height: 16,
+        focal_length_mm: Some(35.0),
+        focal_length_35mm_equiv: Some(35.0),
+        f_number: Some(2.0),
+        exposure_time_s: Some(1.0 / 250.0),
+        iso: Some(400),
+        camera_make: Some("SONY".into()),
+        camera_model: Some("ILCE-7RM5".into()),
+        lens_make: Some("ZEISS".into()),
+        lens_model: Some("FE 35mm F1.4 GM".into()),
+        subject_distance_m: Some(2.4),
+        date_time_original: Some("2026:11:15 16:42:10".into()),
+        artist: Some("Eris Photographer".into()),
+        copyright: Some("CC0".into()),
+        gps: Some(GpsMetadata { latitude_deg: 37.8199, longitude_deg: -122.4783, altitude_m: Some(67.5) }),
+        orientation: Orientation::Rotate90Cw, // Must normalize to Orientation::Normal on export!
+        ..PhotoMetadata::default()
+    };
+    let export_meta = ExportMetadata::from_source(
+        source_meta,
+        None,
+        Some("Emulated via ErisCamera: Leica Summilux-M 35mm f/1.4".into()),
+    );
+
+    let mut formats: Vec<(&str, ExportFormat)> = vec![
+        ("out.jpg", ExportFormat::Jpeg { quality: 92 }),
+        ("out8.png", ExportFormat::Png8),
+        ("out16.png", ExportFormat::Png16),
+        ("out16.tiff", ExportFormat::Tiff16),
+        ("out32.tiff", ExportFormat::Tiff32Float),
+        ("out16.dng", ExportFormat::Dng16),
+        ("out32.dng", ExportFormat::DngFloat32),
+    ];
+    #[cfg(target_os = "macos")]
+    formats.push(("out.heic", ExportFormat::Heic { quality: 90 }));
+
+    for (name, fmt) in formats {
+        let p = dir.file(name);
+        export_image_with_metadata(
+            &p,
+            &img,
+            fmt,
+            ToneMapCurve::Natural,
+            0.75,
+            ColorSpace::LinearSrgb,
+            Some(&export_meta),
+        )
+        .unwrap_or_else(|e| panic!("export {name} failed: {e}"));
+
+        // Reload via load_photo so HEIC ImageIO EXIF and kamadak-exif paths are both verified.
+        let loaded = load_photo(&p, &DecodeOptions::default()).unwrap_or_else(|e| panic!("reload {name} failed: {e}"));
+        let md = &loaded.metadata;
+        assert_eq!(md.orientation, Orientation::Normal, "{name}: orientation not normalized");
+        assert_eq!(md.camera_make.as_deref(), Some("SONY"), "{name}: Make lost");
+        assert_eq!(md.camera_model.as_deref(), Some("ILCE-7RM5"), "{name}: Model lost");
+        assert_eq!(md.lens_model.as_deref(), Some("FE 35mm F1.4 GM"), "{name}: LensModel lost");
+        assert_eq!(md.iso, Some(400), "{name}: ISO lost");
+        assert!((md.focal_length_mm.unwrap_or(0.0) - 35.0).abs() < 0.2, "{name}: FocalLength lost");
+        assert!((md.f_number.unwrap_or(0.0) - 2.0).abs() < 0.1, "{name}: FNumber lost");
+        assert!((md.exposure_time_s.unwrap_or(0.0) - 0.004).abs() < 0.0005, "{name}: ExposureTime lost");
+        assert_eq!(md.date_time_original.as_deref(), Some("2026:11:15 16:42:10"), "{name}: DateTimeOriginal lost");
+        let gps = md.gps.unwrap_or_else(|| panic!("{name}: GPS lost"));
+        assert!((gps.latitude_deg - 37.8199).abs() < 0.01, "{name}: GPS lat drift: {:?}", gps);
+        assert!((gps.longitude_deg - (-122.4783)).abs() < 0.01, "{name}: GPS lon drift: {:?}", gps);
+    }
+
+    // Verify privacy strip mode (`preserve_exif = false`) omits camera & GPS metadata.
+    let mut stripped_meta = export_meta.clone();
+    stripped_meta.preserve_exif = false;
+    let stripped_path = dir.file("stripped.png");
+    export_image_with_metadata(
+        &stripped_path,
+        &img,
+        ExportFormat::Png8,
+        ToneMapCurve::Natural,
+        0.75,
+        ColorSpace::LinearSrgb,
+        Some(&stripped_meta),
+    )
+    .expect("export stripped png");
+    let stripped_md = read_exif_metadata(&stripped_path);
+    assert!(stripped_md.camera_make.is_none());
+    assert!(stripped_md.gps.is_none());
+}
+
+#[test]
+fn dng_opcode_list_parser_vignette_and_distortion() {
+    // Construct a big-endian Adobe DNG 1.4 OpcodeList containing Opcode 1 (WarpRectilinear)
+    // and Opcode 3 (FixVignetteRadial).
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&2u32.to_be_bytes()); // 2 opcodes
+
+    // Opcode 1: WarpRectilinear (1 plane: kr0..kr3, kt0, kt1 + cx, cy)
+    let mut warp_payload = Vec::new();
+    warp_payload.extend_from_slice(&1u32.to_be_bytes());
+    for v in [1.015_f64, -0.045, 0.012, -0.002, 0.0, 0.0, 0.5, 0.5] {
+        warp_payload.extend_from_slice(&v.to_be_bytes());
+    }
+    blob.extend_from_slice(&1u32.to_be_bytes()); // op_id = 1
+    blob.extend_from_slice(&0x0103_0000u32.to_be_bytes()); // dng_ver
+    blob.extend_from_slice(&0u32.to_be_bytes()); // flags
+    blob.extend_from_slice(&(warp_payload.len() as u32).to_be_bytes());
+    blob.extend_from_slice(&warp_payload);
+
+    // Opcode 3: FixVignetteRadial (k0..k4 + cx, cy)
+    let mut vig_payload = Vec::new();
+    for v in [0.32_f64, 0.14, 0.04, 0.0, 0.0, 0.5, 0.5] {
+        vig_payload.extend_from_slice(&v.to_be_bytes());
+    }
+    blob.extend_from_slice(&3u32.to_be_bytes()); // op_id = 3
+    blob.extend_from_slice(&0x0103_0000u32.to_be_bytes());
+    blob.extend_from_slice(&0u32.to_be_bytes());
+    blob.extend_from_slice(&(vig_payload.len() as u32).to_be_bytes());
+    blob.extend_from_slice(&vig_payload);
+
+    let mut corr = NativeLensCorrection::default();
+    assert!(parse_opcode_list_bytes(&blob, &mut corr));
+    assert!(corr.has_distortion());
+    assert!(corr.has_vignette());
+    assert!((corr.distortion_k[0] - 1.015).abs() < 1e-4);
+    assert!((corr.distortion_k[1] - (-0.045)).abs() < 1e-4);
+    assert!((corr.vignette_k[0] - 0.32).abs() < 1e-4);
+    assert!((corr.vignette_k[1] - 0.14).abs() < 1e-4);
+    assert_eq!(corr.vignette_center, [0.5, 0.5]);
+}
+
+#[test]
+fn exif_exposure_ev100_native_blur_and_plane_orientation() {
+    // Sunny 16 rule: f/16, 1/125s, ISO 100 -> EV_100 = log2(256 * 125) = 14.966 (~15 EV).
+    let sunny = PhotoMetadata {
+        focal_length_mm: Some(50.0),
+        focal_length_35mm_equiv: Some(50.0),
+        f_number: Some(16.0),
+        exposure_time_s: Some(1.0 / 125.0),
+        iso: Some(100),
+        ..PhotoMetadata::default()
+    };
+    let ev = sunny.ev100().unwrap();
+    assert!((ev - 14.966).abs() < 0.02, "expected ~15 EV, got {ev}");
+    assert!(sunny.estimated_scene_luminance_cd_m2().unwrap() > 3000.0);
+    assert!(sunny.detailed_telemetry().contains("EV 15.0"));
+
+    // Full-frame 50mm f/1.4 has MUCH larger native blur per diopter than iPhone 6.765mm (48mm equiv) f/1.78!
+    let ff50 = PhotoMetadata {
+        focal_length_mm: Some(50.0),
+        focal_length_35mm_equiv: Some(50.0),
+        f_number: Some(1.4),
+        ..PhotoMetadata::default()
+    };
+    let phone48 = PhotoMetadata {
+        focal_length_mm: Some(6.765),
+        focal_length_35mm_equiv: Some(48.0),
+        f_number: Some(1.78),
+        ..PhotoMetadata::default()
+    };
+    let ff_coc = ff50.native_blur_coc_mm_per_diopter().unwrap();
+    let ph_coc = phone48.native_blur_coc_mm_per_diopter().unwrap();
+    assert!((ff_coc - (2500.0 / 2800.0)).abs() < 1e-3);
+    assert!(ff_coc > ph_coc * 7.0, "FF f/1.4 ({ff_coc}) should vastly exceed phone ({ph_coc})");
+
+    // Smart export format defaults RAW -> Linear DNG 16-bit!
+    assert_eq!(smart_export_format(Some(Path::new("IMG_001.ARW")), true), ExportFormat::Dng16);
+    assert_eq!(smart_export_format(Some(Path::new("photo.jpg")), false), ExportFormat::Jpeg { quality: 92 });
+    assert!(ExportFormat::Dng16.is_linear_raw());
+    assert!(ExportFormat::DngFloat32.is_linear_raw());
+    assert!(ExportFormat::Tiff32Float.is_linear_raw());
+    assert!(!ExportFormat::Jpeg { quality: 92 }.is_linear_raw());
+
+    // Embedded depth plane orientation rotation matches image orientation (3x2 -> 2x3 Rotate90Cw).
+    let plane = vec![1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let (rw, rh, rot) = apply_orientation_to_plane(3, 2, &plane, Orientation::Rotate90Cw);
+    assert_eq!((rw, rh), (2, 3));
+    assert_eq!(rot, vec![4.0, 1.0, 5.0, 2.0, 6.0, 3.0]);
+    let (bw, bh, back) = apply_orientation_to_plane(rw, rh, &rot, Orientation::Rotate90Ccw);
+    assert_eq!((bw, bh), (3, 2));
+    assert_eq!(back, plane);
 }
 
 fn max_abs_diff(a: &LinearRgbImage, b: &LinearRgbImage) -> f32 {

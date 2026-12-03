@@ -6,7 +6,11 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use eriscamera_depth::{DepthModelVariant, DepthResolution, DistanceMapping, ModelComponent};
-use eriscamera_image::ToneMapCurve;
+use eriscamera_film::{
+    AntiHalationBacking, FilmFormat, FilmOutputMode, FilmProcessSettings, FilmStock, GrainMorphology, builtin_films,
+    compute_package_hash, exotic_films, render_film_hd_card_rgba,
+};
+use eriscamera_image::{RawDecodeMode, ToneMapCurve};
 use eriscamera_optics::{
     LensPrescription, PerspectiveMode, SurfaceKind, estimate_lens_mass, render_mini_optics_card_rgba,
 };
@@ -65,6 +69,11 @@ const DEPTH_TIERS: [DepthModelVariant; 4] =
 const TONEMAP_CURVES: [ToneMapCurve; 4] =
     [ToneMapCurve::Natural, ToneMapCurve::AgX, ToneMapCurve::FilmicAces, ToneMapCurve::None];
 
+const FILM_FORMATS: [FilmFormat; 5] = FilmFormat::ALL;
+
+const FILM_OUTPUT_MODES: [FilmOutputMode; 4] =
+    [FilmOutputMode::NoritsuScan, FilmOutputMode::FrontierScan, FilmOutputMode::Ra4Print, FilmOutputMode::RawNegative];
+
 /// Log2 slider bounds for the continuous unconstrained aperture slider (`f/0.10..=f/32.0`).
 const APERTURE_LOG_MIN: f64 = -std::f64::consts::LOG2_10; // log2(0.10)
 const APERTURE_LOG_MAX: f64 = 5.0; // log2(32.0)
@@ -105,6 +114,28 @@ pub enum UiAction {
     SetShowLensBanner(bool),
     ToggleShowLensBanner,
     ResetCharacter,
+
+    // Physically-Simulated Film Emulation controls
+    OpenFilmEditor,
+    ImportFilm,
+    ExportFilm,
+    SelectFilm(Option<String>),
+    SetFilmFormat(FilmFormat),
+    SetFilmOutputMode(FilmOutputMode),
+    SetFilmPushPull(f32),
+    SetFilmHalationStrength(f32),
+    SetFilmGrainStrength(f32),
+    SetFilmStripRemjet(bool),
+    SaveFilmDiagram,
+    ResetFilm,
+
+    // RAW & EXIF Intelligence controls
+    SetRawDecodeMode(RawDecodeMode),
+    SetSubtractNativeBlur(bool),
+    SetCompensateTakingLens(bool),
+    SetPreserveExif(bool),
+    UseEmbeddedDepth,
+
     SelectDepthModel(DepthModelVariant),
     SelectDepthResolution(DepthResolution),
     DownloadModel(ModelComponent),
@@ -136,6 +167,14 @@ pub enum UiAction {
 #[derive(Debug, Clone)]
 pub struct InspectorSyncState {
     pub exif_badge: String,
+    pub exif_telemetry: String,
+    pub is_raw: bool,
+    pub raw_decode_mode: RawDecodeMode,
+    pub has_embedded_depth: bool,
+    pub has_native_lens_opcodes: bool,
+    pub subtract_native_blur: bool,
+    pub compensate_taking_lens: bool,
+    pub preserve_exif_on_export: bool,
     pub selected_lens_id: Option<String>,
     pub active_lens: Option<LensPrescription>,
     pub f_stop: f32,
@@ -145,6 +184,10 @@ pub struct InspectorSyncState {
     pub character: OpticalCharacterParams,
     pub realistic_materials: bool,
     pub show_lens_banner: bool,
+    pub selected_film_id: Option<String>,
+    pub active_film: Option<FilmStock>,
+    pub custom_films: Vec<(String, String)>,
+    pub film_settings: FilmProcessSettings,
     pub depth_backend_name: String,
     pub selected_tier: DepthModelVariant,
     pub selected_res: DepthResolution,
@@ -203,7 +246,32 @@ pub struct InspectorPanel {
     realistic_materials_check: Retained<NSButton>,
     show_lens_banner_check: Retained<NSButton>,
 
-    // Section 5: Depth Pro 2
+    // Section 5: Film Emulation (Ray-Traced Photochemical Darkroom)
+    film_popup: Retained<NSPopUpButton>,
+    film_popup_ids: Rc<RefCell<Vec<String>>>,
+    last_custom_films: RefCell<Vec<(String, String)>>,
+    film_card_box: Retained<OpticalBenchContainerView>,
+    film_card_image_layer: Retained<CALayer>,
+    film_card_off_label: Retained<NSTextField>,
+    film_spec_label: Retained<NSTextField>,
+    film_card_cache_key: RefCell<Option<Option<u64>>>,
+    save_film_diagram_btn: Retained<NSButton>,
+    film_format_seg: Retained<NSSegmentedControl>,
+    film_output_seg: Retained<NSSegmentedControl>,
+    sl_film_push: LabeledSlider,
+    sl_film_halation: LabeledSlider,
+    sl_film_grain: LabeledSlider,
+    film_strip_remjet_check: Retained<NSButton>,
+
+    // Section 6: RAW & EXIF Intelligence
+    raw_mode_badge_label: Retained<NSTextField>,
+    exif_telemetry_label: Retained<NSTextField>,
+    raw_linear_check: Retained<NSButton>,
+    subtract_native_blur_check: Retained<NSButton>,
+    compensate_lens_check: Retained<NSButton>,
+    preserve_exif_check: Retained<NSButton>,
+
+    // Section 7: Depth Pro 2 & Embedded LiDAR/Portrait Depth
     depth_backend_label: Retained<NSTextField>,
     depth_tier_seg: Retained<NSSegmentedControl>,
     depth_res_seg: Retained<NSSegmentedControl>,
@@ -212,6 +280,7 @@ pub struct InspectorPanel {
     download_model_btn: Retained<NSButton>,
     download_fov_btn: Retained<NSButton>,
     rerun_depth_btn: Retained<NSButton>,
+    embedded_depth_btn: Retained<NSButton>,
     selected_tier_for_dl: Rc<Cell<DepthModelVariant>>,
 
     // Section 6: Optical Lab (Advanced) — strictly hidden when `advanced_mode == false`
@@ -728,7 +797,325 @@ impl InspectorPanel {
         doc.addSubview(&make_separator(mtm, CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, 1.0))));
         y += 13.0;
 
-        // --- SECTION 5: DEPTH PRO 2 ---
+        // --- SECTION 5: FILM EMULATION (RAY-TRACED PHOTOCHEMICAL DARKROOM) ---
+        let film_hdr = make_semantic_label(
+            mtm,
+            "Film Emulation",
+            &font_ui(11.5, weight_semibold()),
+            &color_secondary_label(),
+            NSTextAlignment::Left,
+        );
+        film_hdr.setFrame(CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y + 3.0), CGSize::new(inner_w - 64.0, 16.0)));
+        doc.addSubview(&film_hdr);
+
+        let cb_freset = Rc::clone(&on_action);
+        let (film_reset_btn, freset_action) = make_push_button(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X + inner_w - 58.0, y), CGSize::new(58.0, 22.0)),
+            "Reset",
+            NSControlSize::Small,
+            move || cb_freset(UiAction::ResetFilm),
+        );
+        doc.addSubview(&film_reset_btn);
+        actions.push(freset_action);
+
+        y += 26.0;
+        let (initial_film_ids, film_popup_titles) = build_film_popup_items(&[]);
+        let film_popup_ids = Rc::new(RefCell::new(initial_film_ids));
+        let film_ids_ref = Rc::clone(&film_popup_ids);
+        let film_popup_refs: Vec<&str> = film_popup_titles.iter().map(String::as_str).collect();
+        let cb_film = Rc::clone(&on_action);
+        let (film_popup, film_popup_action) = make_popup_button(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, 24.0)),
+            &film_popup_refs,
+            NSControlSize::Small,
+            move |idx| {
+                // Drop RefCell borrow BEFORE emitting action!
+                let target = if idx <= 0 { None } else { film_ids_ref.borrow().get((idx - 1) as usize).cloned() };
+                cb_film(UiAction::SelectFilm(target));
+            },
+        );
+        doc.addSubview(&film_popup);
+        popup_actions.push(film_popup_action);
+
+        y += 30.0;
+        let film_card_h = 98.0;
+        let film_card_box = OpticalBenchContainerView::new(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, film_card_h)),
+        );
+        let film_card_image_layer = CALayer::layer();
+        film_card_image_layer.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(inner_w, film_card_h)));
+        film_card_image_layer.setContentsScale(2.0);
+        if let Some(layer) = film_card_box.layer() {
+            layer.addSublayer(&film_card_image_layer);
+        }
+        let film_card_off_label = make_semantic_label(
+            mtm,
+            "Digital Sensor · Select a Film Stock",
+            &font_ui(11.0, weight_medium()),
+            &crate::theme::ns_color([0.65, 0.68, 0.74, 1.0]),
+            NSTextAlignment::Center,
+        );
+        film_card_off_label
+            .setFrame(CGRect::new(CGPoint::new(8.0, (film_card_h - 16.0) * 0.5), CGSize::new(inner_w - 16.0, 16.0)));
+        film_card_box.addSubview(&film_card_off_label);
+        doc.addSubview(&film_card_box);
+
+        y += film_card_h + 6.0;
+        let film_spec_label = make_semantic_label(
+            mtm,
+            "Photochemical emulsion off",
+            &font_digits(10.5, weight_regular()),
+            &color_secondary_label(),
+            NSTextAlignment::Left,
+        );
+        film_spec_label.setFrame(CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, 15.0)));
+        doc.addSubview(&film_spec_label);
+
+        y += 20.0;
+        let cb_flab = Rc::clone(&on_action);
+        let (open_film_lab_btn, flab_action) = make_push_button(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(card_w, 24.0)),
+            "Open Film Lab…",
+            NSControlSize::Small,
+            move || cb_flab(UiAction::OpenFilmEditor),
+        );
+        open_film_lab_btn.setToolTip(Some(&NSString::from_str(
+            "Open the Film Lab Designer (⇧⌘F) to craft custom emulsions with exotic crystals, dyes, bases & H&D curves",
+        )));
+        doc.addSubview(&open_film_lab_btn);
+        actions.push(flab_action);
+
+        let cb_fdiag = Rc::clone(&on_action);
+        let (save_film_diagram_btn, fdiag_action) = make_push_button(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X + card_w + card_gap, y), CGSize::new(card_w, 24.0)),
+            "Save H&D…",
+            NSControlSize::Small,
+            move || cb_fdiag(UiAction::SaveFilmDiagram),
+        );
+        save_film_diagram_btn
+            .setToolTip(Some(&NSString::from_str("Save high-res H&D sensitometric curve & emulsion cutaway PNG")));
+        doc.addSubview(&save_film_diagram_btn);
+        actions.push(fdiag_action);
+
+        y += 30.0;
+        let ffmt_lbl =
+            make_semantic_label(mtm, "Format", &font_ui(11.5, weight_regular()), &color_label(), NSTextAlignment::Left);
+        ffmt_lbl.setFrame(CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y + 3.0), CGSize::new(50.0, 16.0)));
+        doc.addSubview(&ffmt_lbl);
+
+        let cb_ffmt = Rc::clone(&on_action);
+        let (film_format_seg, ffmt_action) = make_segmented_labels(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X + 52.0, y), CGSize::new(inner_w - 52.0, 24.0)),
+            &["Half", "Cine", "35mm", "6×7", "4×5"],
+            NSControlSize::Small,
+            &font_ui(10.5, weight_regular()),
+            move |idx| {
+                if let Some(&fmt) = FILM_FORMATS.get(idx as usize) {
+                    cb_ffmt(UiAction::SetFilmFormat(fmt));
+                }
+            },
+        );
+        for (i, fmt) in FILM_FORMATS.iter().enumerate() {
+            film_format_seg.setToolTip_forSegment(Some(&NSString::from_str(fmt.label())), i as isize);
+        }
+        doc.addSubview(&film_format_seg);
+        seg_actions.push(ffmt_action);
+
+        y += 30.0;
+        let fout_lbl =
+            make_semantic_label(mtm, "Scan", &font_ui(11.5, weight_regular()), &color_label(), NSTextAlignment::Left);
+        fout_lbl.setFrame(CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y + 3.0), CGSize::new(50.0, 16.0)));
+        doc.addSubview(&fout_lbl);
+
+        let cb_fout = Rc::clone(&on_action);
+        let (film_output_seg, fout_action) = make_segmented_labels(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X + 52.0, y), CGSize::new(inner_w - 52.0, 24.0)),
+            &["Noritsu", "Frontier", "RA-4", "Neg"],
+            NSControlSize::Small,
+            &font_ui(10.5, weight_regular()),
+            move |idx| {
+                if let Some(&mode) = FILM_OUTPUT_MODES.get(idx as usize) {
+                    cb_fout(UiAction::SetFilmOutputMode(mode));
+                }
+            },
+        );
+        for (i, mode) in FILM_OUTPUT_MODES.iter().enumerate() {
+            film_output_seg.setToolTip_forSegment(Some(&NSString::from_str(mode.label())), i as isize);
+        }
+        doc.addSubview(&film_output_seg);
+        seg_actions.push(fout_action);
+
+        y += 32.0;
+        let film_defs = FilmProcessSettings::default();
+        let sl_film_push = make_slider_at(
+            &doc,
+            mtm,
+            y,
+            inner_w,
+            "Push / Pull",
+            -2.0,
+            3.0,
+            f64::from(film_defs.push_pull_stops),
+            fmt_ev,
+            &on_action,
+            |v| UiAction::SetFilmPushPull(v as f32),
+        );
+        y += 38.0;
+        let sl_film_halation = make_slider_at(
+            &doc,
+            mtm,
+            y,
+            inner_w,
+            "Halation (TIR)",
+            0.0,
+            2.5,
+            f64::from(film_defs.halation_strength),
+            fmt_pct,
+            &on_action,
+            |v| UiAction::SetFilmHalationStrength(v as f32),
+        );
+        y += 38.0;
+        let sl_film_grain = make_slider_at(
+            &doc,
+            mtm,
+            y,
+            inner_w,
+            "Silver Grain",
+            0.0,
+            2.0,
+            f64::from(film_defs.grain_strength),
+            fmt_pct,
+            &on_action,
+            |v| UiAction::SetFilmGrainStrength(v as f32),
+        );
+        y += 38.0;
+
+        let cb_remjet = Rc::clone(&on_action);
+        let (film_strip_remjet_check, remjet_action) = make_checkbox(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, 18.0)),
+            "Strip Remjet (Strong Red Halation)",
+            false,
+            move |checked| cb_remjet(UiAction::SetFilmStripRemjet(checked)),
+        );
+        film_strip_remjet_check.setToolTip(Some(&NSString::from_str(
+            "Chemically strip the anti-halation backing layer so bright highlights undergo Total Internal Reflection inside the acetate base",
+        )));
+        doc.addSubview(&film_strip_remjet_check);
+        toggle_actions.push(remjet_action);
+
+        y += 28.0;
+        doc.addSubview(&make_separator(mtm, CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, 1.0))));
+        y += 13.0;
+
+        // --- SECTION 6: RAW & EXIF INTELLIGENCE ---
+        let raw_hdr = make_semantic_label(
+            mtm,
+            "RAW & EXIF",
+            &font_ui(11.5, weight_semibold()),
+            &color_secondary_label(),
+            NSTextAlignment::Left,
+        );
+        raw_hdr.setFrame(CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(100.0, 16.0)));
+        doc.addSubview(&raw_hdr);
+
+        let raw_mode_badge_label = make_semantic_label(
+            mtm,
+            "SDR",
+            &font_digits(10.5, weight_medium()),
+            &color_tertiary_label(),
+            NSTextAlignment::Right,
+        );
+        raw_mode_badge_label
+            .setFrame(CGRect::new(CGPoint::new(SIDEBAR_PAD_X + 100.0, y), CGSize::new(inner_w - 100.0, 16.0)));
+        doc.addSubview(&raw_mode_badge_label);
+
+        y += 20.0;
+        let exif_telemetry_label = make_semantic_label(
+            mtm,
+            "No camera EXIF loaded",
+            &font_digits(10.5, weight_regular()),
+            &color_secondary_label(),
+            NSTextAlignment::Left,
+        );
+        exif_telemetry_label.setFrame(CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, 16.0)));
+        doc.addSubview(&exif_telemetry_label);
+
+        y += 22.0;
+        let cb_raw_lin = Rc::clone(&on_action);
+        let (raw_linear_check, raw_lin_action) = make_checkbox(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, 18.0)),
+            "RAW Linear Pass-Through (Unclipped)",
+            true,
+            move |checked| {
+                let mode = if checked { RawDecodeMode::LinearPassThrough } else { RawDecodeMode::AppleCalibrated };
+                cb_raw_lin(UiAction::SetRawDecodeMode(mode));
+            },
+        );
+        raw_linear_check.setToolTip(Some(&NSString::from_str(
+            "Decode RAW sensor data linearly via rawler with HDR headroom > 1.0 instead of Apple calibrated tone curve (reloads active RAW)",
+        )));
+        doc.addSubview(&raw_linear_check);
+        toggle_actions.push(raw_lin_action);
+
+        y += 22.0;
+        let cb_sub_blur = Rc::clone(&on_action);
+        let (subtract_native_blur_check, sub_blur_action) = make_checkbox(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, 18.0)),
+            "Subtract Native Aperture Blur (EXIF)",
+            true,
+            move |checked| cb_sub_blur(UiAction::SetSubtractNativeBlur(checked)),
+        );
+        subtract_native_blur_check.setToolTip(Some(&NSString::from_str(
+            "Quadrature subtraction of the taking camera's native optical blur using EXIF FNumber and sensor crop factor",
+        )));
+        doc.addSubview(&subtract_native_blur_check);
+        toggle_actions.push(sub_blur_action);
+
+        y += 22.0;
+        let cb_comp = Rc::clone(&on_action);
+        let (compensate_lens_check, comp_action) = make_checkbox(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, 18.0)),
+            "Compensate Taking Lens (DNG Opcodes)",
+            true,
+            move |checked| cb_comp(UiAction::SetCompensateTakingLens(checked)),
+        );
+        compensate_lens_check.setToolTip(Some(&NSString::from_str(
+            "Pre-invert DNG OpcodeList WarpRectilinear distortion & FixVignetteRadial shading before applying the emulated lens",
+        )));
+        doc.addSubview(&compensate_lens_check);
+        toggle_actions.push(comp_action);
+
+        y += 22.0;
+        let cb_exif = Rc::clone(&on_action);
+        let (preserve_exif_check, exif_action) = make_checkbox(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, 18.0)),
+            "Preserve EXIF & GPS on Export",
+            true,
+            move |checked| cb_exif(UiAction::SetPreserveExif(checked)),
+        );
+        preserve_exif_check.setToolTip(Some(&NSString::from_str(
+            "Preserve camera EXIF, GPS, DateTimeOriginal, and emulated lens/film description across JPEG, HEIC, PNG, TIFF, and Linear DNG exports",
+        )));
+        doc.addSubview(&preserve_exif_check);
+        toggle_actions.push(exif_action);
+
+        y += 28.0;
+        doc.addSubview(&make_separator(mtm, CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(inner_w, 1.0))));
+        y += 13.0;
+
+        // --- SECTION 7: DEPTH PRO 2 & EMBEDDED LIDAR/PORTRAIT DEPTH ---
         let depth_hdr = make_semantic_label(
             mtm,
             "Depth Pro 2",
@@ -822,7 +1209,7 @@ impl InspectorPanel {
         let cb_dl = Rc::clone(&on_action);
         let (download_model_btn, dl_action) = make_push_button(
             mtm,
-            CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(116.0, 24.0)),
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(card_w, 24.0)),
             "Download B",
             NSControlSize::Small,
             move || {
@@ -836,24 +1223,40 @@ impl InspectorPanel {
         let cb_fov = Rc::clone(&on_action);
         let (download_fov_btn, fov_action) = make_push_button(
             mtm,
-            CGRect::new(CGPoint::new(SIDEBAR_PAD_X + 122.0, y), CGSize::new(92.0, 24.0)),
-            "FOV",
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X + card_w + card_gap, y), CGSize::new(card_w, 24.0)),
+            "Download FOV",
             NSControlSize::Small,
             move || cb_fov(UiAction::DownloadModel(ModelComponent::Fov)),
         );
         doc.addSubview(&download_fov_btn);
         actions.push(fov_action);
 
+        y += 28.0;
         let cb_rerun = Rc::clone(&on_action);
         let (rerun_depth_btn, rerun_action) = make_push_button(
             mtm,
-            CGRect::new(CGPoint::new(SIDEBAR_PAD_X + 220.0, y), CGSize::new(68.0, 24.0)),
-            "Re-run",
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X, y), CGSize::new(card_w, 24.0)),
+            "Re-run Depth",
             NSControlSize::Small,
             move || cb_rerun(UiAction::RerunDepth),
         );
         doc.addSubview(&rerun_depth_btn);
         actions.push(rerun_action);
+
+        let cb_emb = Rc::clone(&on_action);
+        let (embedded_depth_btn, emb_action) = make_push_button(
+            mtm,
+            CGRect::new(CGPoint::new(SIDEBAR_PAD_X + card_w + card_gap, y), CGSize::new(card_w, 24.0)),
+            "Embedded Depth",
+            NSControlSize::Small,
+            move || cb_emb(UiAction::UseEmbeddedDepth),
+        );
+        embedded_depth_btn.setToolTip(Some(&NSString::from_str(
+            "Use container-embedded Apple iPhone Portrait / LiDAR auxiliary depth map when present",
+        )));
+        embedded_depth_btn.setEnabled(false);
+        doc.addSubview(&embedded_depth_btn);
+        actions.push(emb_action);
 
         let standard_doc_h = y + 42.0;
 
@@ -1418,6 +1821,27 @@ impl InspectorPanel {
             tonemap_seg,
             realistic_materials_check,
             show_lens_banner_check,
+            film_popup,
+            film_popup_ids,
+            last_custom_films: RefCell::new(Vec::new()),
+            film_card_box,
+            film_card_image_layer,
+            film_card_off_label,
+            film_spec_label,
+            film_card_cache_key: RefCell::new(None),
+            save_film_diagram_btn,
+            film_format_seg,
+            film_output_seg,
+            sl_film_push,
+            sl_film_halation,
+            sl_film_grain,
+            film_strip_remjet_check,
+            raw_mode_badge_label,
+            exif_telemetry_label,
+            raw_linear_check,
+            subtract_native_blur_check,
+            compensate_lens_check,
+            preserve_exif_check,
             depth_backend_label,
             depth_tier_seg,
             depth_res_seg,
@@ -1426,6 +1850,7 @@ impl InspectorPanel {
             download_model_btn,
             download_fov_btn,
             rerun_depth_btn,
+            embedded_depth_btn,
             selected_tier_for_dl,
             advanced_container,
             exotic_seg_row1,
@@ -1535,7 +1960,13 @@ impl InspectorPanel {
             self.show_lens_banner_check.setState(banner_state);
         }
 
-        // 5. Depth Pro 2 section.
+        // 5. Film Emulation section.
+        self.sync_film_section(snap);
+
+        // 6. RAW & EXIF Intelligence section.
+        self.sync_raw_exif_section(snap);
+
+        // 7. Depth Pro 2 & Embedded LiDAR/Portrait Depth section.
         self.selected_tier_for_dl.set(snap.selected_tier);
         self.depth_backend_label.setStringValue(&NSString::from_str(&snap.depth_backend_name));
         let tier_idx = DEPTH_TIERS.iter().position(|&t| t == snap.selected_tier).unwrap_or(1);
@@ -1585,8 +2016,14 @@ impl InspectorPanel {
         self.download_model_btn.setEnabled(snap.downloading.is_none());
         self.download_fov_btn.setEnabled(snap.downloading.is_none());
         self.rerun_depth_btn.setEnabled(!snap.busy_depth && snap.downloading.is_none());
+        self.embedded_depth_btn.setEnabled(snap.has_embedded_depth && !snap.busy_depth && snap.downloading.is_none());
+        self.embedded_depth_btn.setTitle(&NSString::from_str(if snap.has_embedded_depth {
+            "Embedded Depth"
+        } else {
+            "No LiDAR Depth"
+        }));
 
-        // 6. Strict Gating & Sync of Optical Lab (Advanced) section.
+        // 8. Strict Gating & Sync of Optical Lab (Advanced) section.
         if self.last_advanced_mode.replace(snap.advanced_mode) != snap.advanced_mode {
             self.advanced_container.setHidden(!snap.advanced_mode);
             let doc_h = if snap.advanced_mode {
@@ -1599,6 +2036,154 @@ impl InspectorPanel {
 
         if snap.advanced_mode {
             self.sync_advanced_section(snap);
+        }
+    }
+
+    fn sync_film_section(&self, snap: &InspectorSyncState) {
+        // Dynamically rebuild popup when user saves/imports new custom `.erisfilm` stocks.
+        if *self.last_custom_films.borrow() != snap.custom_films {
+            let (ids, titles) = build_film_popup_items(&snap.custom_films);
+            let ns_titles: Vec<Retained<NSString>> = titles.iter().map(|t| NSString::from_str(t)).collect();
+            self.film_popup.removeAllItems();
+            self.film_popup.addItemsWithTitles(&NSArray::from_retained_slice(&ns_titles));
+            *self.film_popup_ids.borrow_mut() = ids;
+            *self.last_custom_films.borrow_mut() = snap.custom_films.clone();
+        }
+
+        let active_idx = snap
+            .selected_film_id
+            .as_deref()
+            .and_then(|id| self.film_popup_ids.borrow().iter().position(|fid| fid == id))
+            .map(|i| (i + 1) as isize)
+            .unwrap_or(0);
+        if self.film_popup.indexOfSelectedItem() != active_idx {
+            self.film_popup.selectItemAtIndex(active_idx);
+        }
+
+        let active_stock = snap.active_film.as_ref();
+        let has_film = active_stock.is_some();
+        let fs = &snap.film_settings;
+
+        let fmt_idx = FILM_FORMATS.iter().position(|&f| f == fs.format).unwrap_or(2) as isize;
+        if self.film_format_seg.selectedSegment() != fmt_idx {
+            self.film_format_seg.setSelectedSegment(fmt_idx);
+        }
+        self.film_format_seg.setEnabled(has_film);
+
+        let out_idx = FILM_OUTPUT_MODES.iter().position(|&m| m == fs.output_mode).unwrap_or(0) as isize;
+        if self.film_output_seg.selectedSegment() != out_idx {
+            self.film_output_seg.setSelectedSegment(out_idx);
+        }
+        self.film_output_seg.setEnabled(has_film);
+
+        self.sl_film_push.set_enabled(has_film);
+        self.sl_film_push.set_value(f64::from(fs.push_pull_stops));
+        self.sl_film_halation.set_enabled(has_film);
+        self.sl_film_halation.set_value(f64::from(fs.halation_strength));
+        self.sl_film_grain.set_enabled(has_film);
+        self.sl_film_grain.set_value(f64::from(fs.grain_strength));
+
+        let remjet_state = if fs.strip_remjet { NSControlStateValueOn } else { NSControlStateValueOff };
+        if self.film_strip_remjet_check.state() != remjet_state {
+            self.film_strip_remjet_check.setState(remjet_state);
+        }
+        self.film_strip_remjet_check.setEnabled(has_film);
+        self.save_film_diagram_btn.setEnabled(has_film);
+
+        // Cached 2× Retina live H&D characteristic curve & emulsion cross-section card.
+        let card_key = active_stock.map(|s| compute_package_hash(s, fs));
+        if self.film_card_cache_key.borrow().as_ref() != Some(&card_key) {
+            *self.film_card_cache_key.borrow_mut() = Some(card_key);
+            match active_stock {
+                Some(stock) => {
+                    let morph = match stock.grain_spec.morphology {
+                        GrainMorphology::TabularTGrain => "T-Grain",
+                        GrainMorphology::CubicClassic => "Cubic",
+                        GrainMorphology::MicroFine => "Micro",
+                        GrainMorphology::CoarseClumped => "Coarse",
+                    };
+                    let eff_stack = stock.emulsion.with_strip_remjet(fs.strip_remjet);
+                    let backing = match eff_stack.anti_halation_backing {
+                        AntiHalationBacking::StrippedAir => "TIR",
+                        AntiHalationBacking::Mirror { .. } => "Mirror",
+                        AntiHalationBacking::Remjet { .. } => "Remjet",
+                        AntiHalationBacking::DyedBase { .. } => "AHU",
+                    };
+                    let spec = format!(
+                        "{} · {} · ISO {} · {morph} · {backing}",
+                        stock.process.short_label(),
+                        stock.crystal_material.short_label(),
+                        stock.iso
+                    );
+                    let tip = format!("{} — {}", stock.full_name, stock.description);
+                    let tip_ns = NSString::from_str(&tip);
+                    self.film_spec_label.setStringValue(&NSString::from_str(&spec));
+                    self.film_spec_label.setToolTip(Some(&tip_ns));
+                    self.film_card_box.setToolTip(Some(&tip_ns));
+                    self.film_card_off_label.setHidden(true);
+
+                    let rgba = render_film_hd_card_rgba(stock, fs, 576, 196);
+                    if let Some(cg) = rgba_to_cgimage(&rgba, 576, 196) {
+                        disable_ca_actions(|| {
+                            self.film_card_image_layer.setHidden(false);
+                            unsafe { self.film_card_image_layer.setContents(Some(cf_as_any_object(cg.as_ref()))) };
+                        });
+                    }
+                }
+                None => {
+                    self.film_spec_label.setStringValue(&NSString::from_str("Photochemical emulsion off"));
+                    self.film_spec_label.setToolTip(None);
+                    self.film_card_box.setToolTip(None);
+                    self.film_card_off_label.setHidden(false);
+                    disable_ca_actions(|| {
+                        self.film_card_image_layer.setHidden(true);
+                    });
+                }
+            }
+        }
+    }
+
+    fn sync_raw_exif_section(&self, snap: &InspectorSyncState) {
+        let mode_badge = if snap.is_raw {
+            match snap.raw_decode_mode {
+                RawDecodeMode::LinearPassThrough => "RAW Linear",
+                RawDecodeMode::AppleCalibrated => "RAW Apple",
+            }
+        } else {
+            "SDR"
+        };
+        self.raw_mode_badge_label.setStringValue(&NSString::from_str(mode_badge));
+        let badge_col = if snap.is_raw { color_accent() } else { color_tertiary_label() };
+        self.raw_mode_badge_label.setTextColor(Some(&badge_col));
+
+        let telemetry_ns = NSString::from_str(&snap.exif_telemetry);
+        self.exif_telemetry_label.setStringValue(&telemetry_ns);
+        self.exif_telemetry_label.setToolTip(Some(&telemetry_ns));
+
+        let raw_lin_state = if snap.raw_decode_mode == RawDecodeMode::LinearPassThrough {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        };
+        if self.raw_linear_check.state() != raw_lin_state {
+            self.raw_linear_check.setState(raw_lin_state);
+        }
+        self.raw_linear_check.setEnabled(snap.is_raw);
+
+        let sub_state = if snap.subtract_native_blur { NSControlStateValueOn } else { NSControlStateValueOff };
+        if self.subtract_native_blur_check.state() != sub_state {
+            self.subtract_native_blur_check.setState(sub_state);
+        }
+
+        let comp_state = if snap.compensate_taking_lens { NSControlStateValueOn } else { NSControlStateValueOff };
+        if self.compensate_lens_check.state() != comp_state {
+            self.compensate_lens_check.setState(comp_state);
+        }
+        self.compensate_lens_check.setEnabled(snap.has_native_lens_opcodes);
+
+        let exif_state = if snap.preserve_exif_on_export { NSControlStateValueOn } else { NSControlStateValueOff };
+        if self.preserve_exif_check.state() != exif_state {
+            self.preserve_exif_check.setState(exif_state);
         }
     }
 
@@ -1868,6 +2453,27 @@ pub fn format_bench_spec_caption(lens: &LensPrescription) -> (String, String) {
     let compact = format!("{base_formula_short} · {}", mass.format_compact());
     let detailed = format!("Estimated Weight: {}", mass.format_detailed());
     (compact, detailed)
+}
+
+fn build_film_popup_items(custom_films: &[(String, String)]) -> (Vec<String>, Vec<String>) {
+    let classics = builtin_films();
+    let exotics = exotic_films();
+    let mut ids = Vec::with_capacity(classics.len() + exotics.len() + custom_films.len());
+    let mut titles = Vec::with_capacity(1 + classics.len() + exotics.len() + custom_films.len());
+    titles.push("Digital Sensor · Off".to_string());
+    for s in classics {
+        titles.push(format!("{} · {} (ISO {})", s.process.short_label(), s.short_name, s.iso));
+        ids.push(s.id);
+    }
+    for s in exotics {
+        titles.push(format!("Lab · {} (ISO {})", s.short_name, s.iso));
+        ids.push(s.id);
+    }
+    for (id, name) in custom_films {
+        titles.push(format!("Custom · {name}"));
+        ids.push(id.clone());
+    }
+    (ids, titles)
 }
 
 /// Compact display label (`S`, `B`, `L`, `H+`) for Depth Pro 2 model tiers.

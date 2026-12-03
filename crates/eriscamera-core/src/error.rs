@@ -7,6 +7,9 @@ pub enum CoreError {
     #[error("optics error: {0}")]
     Optics(#[from] eriscamera_optics::OpticsError),
 
+    #[error("film error: {0}")]
+    Film(#[from] eriscamera_film::FilmError),
+
     #[error("image error: {0}")]
     Image(#[from] eriscamera_image::ImageError),
 

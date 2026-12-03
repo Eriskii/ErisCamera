@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 bytemuck.workspace = true
 eriscamera-depth.workspace = true
+eriscamera-film.workspace = true
 eriscamera-image.workspace = true
 eriscamera-optics.workspace = true
 half.workspace = true

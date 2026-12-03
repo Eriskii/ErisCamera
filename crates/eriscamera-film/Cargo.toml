@@ -1,0 +1,16 @@
+[package]
+name = "eriscamera-film"
+description = "Physically-simulated, ray-traced multi-layer photographic film emulation (emulsion halation, spectral sensitivity, H&D curves, DIR chemistry, CMY dye absorption, and silver-halide grain)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+bytemuck.workspace = true
+png.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

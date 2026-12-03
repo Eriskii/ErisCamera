@@ -14,20 +14,38 @@ use rawler::rawsource::RawSource;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::aux_depth::{EmbeddedDepthData, extract_embedded_depth};
 use crate::color::expand_sdr_highlights_pixel;
+use crate::dng::{parse_dng_lens_opcodes, read_dng_baseline_exposure};
 use crate::error::ImageError;
-use crate::exif::{Orientation, PhotoMetadata, read_exif_metadata};
+use crate::exif::{Orientation, PhotoMetadata, RawCameraColorProfile, read_exif_metadata};
 use crate::linear::{ColorSpace, LinearRgbImage, srgb_to_linear_channel};
 
-/// A decoded scene-referred linear RGB photo paired with its extracted camera metadata.
+/// Strategy used when decoding camera RAW / DNG files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum RawDecodeMode {
+    /// Pure unclipped linear sensor demosaic via `rawler` first (preserving raw linear tone,
+    /// highlight headroom `> 1.0`, and camera matrix calibration for pass-through Linear DNG
+    /// export), falling back to macOS `ImageIO` for Apple ProRAW / exotic compressed RAWs.
+    #[default]
+    LinearPassThrough,
+    /// Apple's calibrated native `ImageIO` RAW engine first on macOS (applies Apple's camera
+    /// tone curve, noise reduction, and ProRAW computational profile), falling back to `rawler`.
+    AppleCalibrated,
+}
+
+/// A decoded scene-referred linear RGB photo paired with its extracted camera metadata and any
+/// embedded auxiliary depth map (e.g. Apple iPhone Portrait / LiDAR depth).
 #[derive(Debug, Clone)]
 pub struct DecodedPhoto {
     pub image: LinearRgbImage,
     pub metadata: PhotoMetadata,
+    pub embedded_depth: Option<EmbeddedDepthData>,
 }
 
 /// Options controlling how input photographs are linearized and prepared for optical simulation.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DecodeOptions {
     /// Target scene-referred linear working gamut.
     pub target_color_space: ColorSpace,
@@ -37,11 +55,18 @@ pub struct DecodeOptions {
     pub sdr_highlight_expansion: f32,
     /// Linear exposure bias in EV stops (`pixel *= 2^ev`).
     pub exposure_bias_ev: f32,
+    /// RAW decoding strategy (pure linear pass-through vs Apple calibrated RAW).
+    pub raw_decode_mode: RawDecodeMode,
 }
 
 impl Default for DecodeOptions {
     fn default() -> Self {
-        Self { target_color_space: ColorSpace::LinearDisplayP3, sdr_highlight_expansion: 0.0, exposure_bias_ev: 0.0 }
+        Self {
+            target_color_space: ColorSpace::LinearDisplayP3,
+            sdr_highlight_expansion: 0.0,
+            exposure_bias_ev: 0.0,
+            raw_decode_mode: RawDecodeMode::LinearPassThrough,
+        }
     }
 }
 
@@ -153,22 +178,50 @@ pub fn load_photo(path: &Path, options: &DecodeOptions) -> Result<DecodedPhoto, 
             if metadata.format_label.is_empty() {
                 metadata.format_label = "RAW".to_string();
             }
+            if metadata.native_lens_correction.is_none() {
+                metadata.native_lens_correction = parse_dng_lens_opcodes(path);
+            }
             #[cfg(target_os = "macos")]
             {
-                // Prefer Apple's calibrated native ImageIO RAW engine on macOS (handles Apple
-                // ProRAW 48 MP DNG, Sony ARW, Canon CR2/CR3, Nikon NEF, Fuji RAF with exact
-                // camera color profiles, white balance, and full sensor resolution), falling back
-                // to pure-Rust `rawler` for unsupported exotic RAW formats.
-                match decode_with_imageio_and_metadata(path, options.target_color_space, Some(&mut metadata)) {
-                    Ok(img) => (img, true),
-                    Err(imageio_err) => match decode_raw_with_rawler(path, options.target_color_space, &mut metadata) {
-                        Ok(img) => (img, true),
-                        Err(rawler_err) => {
-                            return Err(ImageError::RawDecode(format!(
-                                "macOS ImageIO failed ({imageio_err}); rawler fallback failed ({rawler_err})"
-                            )));
+                match options.raw_decode_mode {
+                    RawDecodeMode::LinearPassThrough => {
+                        // Prefer pure unclipped linear sensor demosaic via `rawler` first so RAW
+                        // tone, dynamic range headroom > 1.0, and camera matrix calibration stay
+                        // pristine for pass-through Linear DNG export; fall back to Apple ImageIO
+                        // for Apple ProRAW / JPEG-XL / exotic compressed RAWs.
+                        match decode_raw_with_rawler(path, options.target_color_space, &mut metadata) {
+                            Ok(img) => (img, true),
+                            Err(rawler_err) => {
+                                match decode_with_imageio_and_metadata(
+                                    path,
+                                    options.target_color_space,
+                                    Some(&mut metadata),
+                                ) {
+                                    Ok(img) => (img, true),
+                                    Err(imageio_err) => {
+                                        return Err(ImageError::RawDecode(format!(
+                                            "rawler linear decode failed ({rawler_err}); macOS ImageIO fallback failed ({imageio_err})"
+                                        )));
+                                    }
+                                }
+                            }
                         }
-                    },
+                    }
+                    RawDecodeMode::AppleCalibrated => {
+                        match decode_with_imageio_and_metadata(path, options.target_color_space, Some(&mut metadata)) {
+                            Ok(img) => (img, true),
+                            Err(imageio_err) => {
+                                match decode_raw_with_rawler(path, options.target_color_space, &mut metadata) {
+                                    Ok(img) => (img, true),
+                                    Err(rawler_err) => {
+                                        return Err(ImageError::RawDecode(format!(
+                                            "macOS ImageIO failed ({imageio_err}); rawler fallback failed ({rawler_err})"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             #[cfg(not(target_os = "macos"))]
@@ -193,6 +246,12 @@ pub fn load_photo(path: &Path, options: &DecodeOptions) -> Result<DecodedPhoto, 
             }
         }
         FileKind::StandardRaster => {
+            if metadata.native_lens_correction.is_none()
+                && header_len >= 4
+                && (header.starts_with(b"II*\0") || header.starts_with(b"MM\0*"))
+            {
+                metadata.native_lens_correction = parse_dng_lens_opcodes(path);
+            }
             // On macOS, decode JPEG/TIFF/WebP/PNG via ColorSync-backed ImageIO first so EVERY
             // embedded ICC v2/v4 profile (Display P3 UTF-16BE, Adobe RGB, ProPhoto RGB, Rec.2020,
             // sRGB) is converted accurately to linear working space without gamut drift.
@@ -242,10 +301,16 @@ pub fn load_photo(path: &Path, options: &DecodeOptions) -> Result<DecodedPhoto, 
         },
     };
 
+    // Extract any embedded auxiliary depth/disparity plane (e.g. Apple Portrait / LiDAR) and align
+    // it with the normalized upright image orientation.
+    let embedded_depth = extract_embedded_depth(path, metadata.orientation);
+    metadata.has_embedded_depth = embedded_depth.is_some();
+
     // Normalize orientation so image pixels and metadata dimensions are always upright.
     let mut image = metadata.orientation.apply(raw_linear);
     metadata.width = image.width;
     metadata.height = image.height;
+    metadata.sensor_crop_factor = metadata.effective_crop_factor();
 
     // Expand near-clipped SDR highlights into smooth linear headroom unless the capture already
     // contains true linear HDR data (RAW/DNG, float TIFF, or HDR ImageIO).
@@ -263,7 +328,7 @@ pub fn load_photo(path: &Path, options: &DecodeOptions) -> Result<DecodedPhoto, 
     // Guarantee output matches requested working linear color space.
     image.convert_color_space_in_place(options.target_color_space);
 
-    Ok(DecodedPhoto { image, metadata })
+    Ok(DecodedPhoto { image, metadata, embedded_depth })
 }
 
 /// Decodes standard raster formats (JPEG, PNG 8/16-bit, TIFF 8/16/32f, WebP) via the `image` crate.
@@ -551,8 +616,23 @@ fn decode_raw_with_rawler(
     let intermediate = develop.develop_intermediate(&rawimage).map_err(|e| ImageError::RawDecode(e.to_string()))?;
 
     // Compute unclipped D65 camera-to-linear-sRGB color matrix + white balance.
-    let cam2srgb = build_camera_to_linear_srgb_matrix(&rawimage);
+    let (cam2srgb, xyz2cam_d65) = build_camera_to_linear_srgb_matrix(&rawimage);
     let wb = sanitize_wb_coeffs(rawimage.wb_coeffs);
+    let baseline_ev = read_dng_baseline_exposure(path).unwrap_or(0.0);
+
+    let unique_camera_model = match (metadata.camera_make.as_deref(), metadata.camera_model.as_deref()) {
+        (Some(mk), Some(md)) => Some(format!("{mk} {md}")),
+        (None, Some(md)) => Some(md.to_string()),
+        _ => None,
+    };
+    metadata.raw_color_profile = Some(RawCameraColorProfile {
+        color_matrix_1: xyz2cam_d65,
+        calibration_illuminant_1: 21, // D65
+        as_shot_neutral: [wb[0], wb[1], wb[2]],
+        baseline_exposure: baseline_ev,
+        unique_camera_model,
+        linear_passthrough_decoded: true,
+    });
 
     let (width, height, pixels) = match intermediate {
         Intermediate::Monochrome(pix) => {
@@ -616,11 +696,14 @@ fn decode_raw_with_rawler(
     };
 
     let mut img = LinearRgbImage::from_pixels(width, height, pixels, ColorSpace::LinearSrgb);
+    if baseline_ev.is_finite() && baseline_ev.abs() > 1e-4 {
+        img.scale_exposure(baseline_ev);
+    }
     img.convert_color_space_in_place(target_color_space);
     Ok(img)
 }
 
-fn build_camera_to_linear_srgb_matrix(rawimage: &rawler::RawImage) -> [[f32; 4]; 3] {
+fn build_camera_to_linear_srgb_matrix(rawimage: &rawler::RawImage) -> ([[f32; 4]; 3], [[f32; 3]; 3]) {
     let mut xyz2cam: [[f32; 3]; 4] = [[0.0; 3]; 4];
     let (illu, matrix) = rawimage
         .color_matrix_find_first([
@@ -654,9 +737,10 @@ fn build_camera_to_linear_srgb_matrix(rawimage: &rawler::RawImage) -> [[f32; 4];
             xyz2cam[i][j] = d65_matrix[i * 3 + j];
         }
     }
+    let xyz2cam_3x3 = [xyz2cam[0], xyz2cam[1], xyz2cam[2]];
 
     let rgb2cam = normalize(multiply(&xyz2cam, &SRGB_TO_XYZ_D65));
-    pseudo_inverse(rgb2cam)
+    (pseudo_inverse(rgb2cam), xyz2cam_3x3)
 }
 
 fn sanitize_wb_coeffs(raw_wb: [f32; 4]) -> [f32; 4] {
@@ -786,6 +870,33 @@ fn decode_with_imageio_and_metadata(
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
+    fn dict_f64_any(dict: &NSDictionary<NSString, AnyObject>, key: &str) -> Option<f64> {
+        let k = NSString::from_str(key);
+        let obj = dict.objectForKey(&k)?;
+        let num = obj.downcast_ref::<NSNumber>()?;
+        let v = num.doubleValue();
+        v.is_finite().then_some(v)
+    }
+
+    fn dict_first_u32_in_array(dict: &NSDictionary<NSString, AnyObject>, key: &str) -> Option<u32> {
+        let k = NSString::from_str(key);
+        let obj = dict.objectForKey(&k)?;
+        if let Some(num) = obj.downcast_ref::<NSNumber>() {
+            return u32::try_from(num.integerValue()).ok().filter(|&n| n > 0);
+        }
+        let is_arr: bool = unsafe { objc2::msg_send![&*obj, isKindOfClass: objc2::class!(NSArray)] };
+        if !is_arr {
+            return None;
+        }
+        let count: usize = unsafe { objc2::msg_send![&*obj, count] };
+        if count == 0 {
+            return None;
+        }
+        let first: Option<objc2::rc::Retained<AnyObject>> = unsafe { objc2::msg_send![&*obj, objectAtIndex: 0usize] };
+        let num = first.as_deref()?.downcast_ref::<NSNumber>()?;
+        u32::try_from(num.integerValue()).ok().filter(|&n| n > 0)
+    }
+
     fn dict_sub(
         dict: &NSDictionary<NSString, AnyObject>,
         key: &str,
@@ -858,6 +969,12 @@ fn decode_with_imageio_and_metadata(
             if md.camera_model.is_none() {
                 md.camera_model = dict_string(&tiff, "Model");
             }
+            if md.artist.is_none() {
+                md.artist = dict_string(&tiff, "Artist");
+            }
+            if md.copyright.is_none() {
+                md.copyright = dict_string(&tiff, "Copyright");
+            }
         }
         if let Some(exif) = dict_sub(ns, "{Exif}") {
             if md.focal_length_mm.is_none() {
@@ -872,9 +989,43 @@ fn decode_with_imageio_and_metadata(
             if md.exposure_time_s.is_none() {
                 md.exposure_time_s = dict_f32(&exif, "ExposureTime");
             }
+            if md.iso.is_none() {
+                md.iso = dict_first_u32_in_array(&exif, "ISOSpeedRatings");
+            }
+            if md.lens_make.is_none() {
+                md.lens_make = dict_string(&exif, "LensMake");
+            }
             if md.lens_model.is_none() {
                 md.lens_model = dict_string(&exif, "LensModel");
             }
+            if md.subject_distance_m.is_none()
+                && let Some(dist) = dict_f32(&exif, "SubjectDistance")
+                && (0.05..=500.0).contains(&dist)
+            {
+                md.subject_distance_m = Some(dist);
+            }
+            if md.date_time_original.is_none() {
+                md.date_time_original = dict_string(&exif, "DateTimeOriginal");
+            }
+            if md.date_time_digitized.is_none() {
+                md.date_time_digitized = dict_string(&exif, "DateTimeDigitized");
+            }
+        }
+        if md.gps.is_none()
+            && let Some(gps) = dict_sub(ns, "{GPS}")
+            && let (Some(mut lat), Some(mut lon)) = (dict_f64_any(&gps, "Latitude"), dict_f64_any(&gps, "Longitude"))
+        {
+            if dict_string(&gps, "LatitudeRef").is_some_and(|r| r.to_ascii_uppercase().starts_with('S')) {
+                lat = -lat.abs();
+            }
+            if dict_string(&gps, "LongitudeRef").is_some_and(|r| r.to_ascii_uppercase().starts_with('W')) {
+                lon = -lon.abs();
+            }
+            let altitude_m = dict_f64_any(&gps, "Altitude").map(|a| {
+                let below = dict_f64_any(&gps, "AltitudeRef").is_some_and(|r| r >= 0.5);
+                if below { -a.abs() } else { a.abs() }
+            });
+            md.gps = Some(crate::exif::GpsMetadata { latitude_deg: lat, longitude_deg: lon, altitude_m });
         }
     }
 

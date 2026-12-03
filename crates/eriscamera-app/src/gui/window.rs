@@ -517,6 +517,137 @@ fn install_main_menu(
     lens_item.setSubmenu(Some(&lens_menu));
     main_menu.addItem(&lens_item);
 
+    // 5. Film menu
+    let film_item = NSMenuItem::new(mtm);
+    let film_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Film"));
+    {
+        let w = Rc::downgrade(ctrl);
+        add_item(
+            &film_menu,
+            "Open Film Lab Designer…",
+            "f",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            Box::new(move || {
+                if let Some(c) = w.upgrade() {
+                    c.handle_ui_action(UiAction::OpenFilmEditor);
+                }
+            }),
+        );
+    }
+    film_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    {
+        let w = Rc::downgrade(ctrl);
+        add_item(
+            &film_menu,
+            "Digital Sensor (No Film)",
+            "",
+            NSEventModifierFlags::empty(),
+            Box::new(move || {
+                if let Some(c) = w.upgrade() {
+                    c.handle_ui_action(UiAction::SelectFilm(None));
+                }
+            }),
+        );
+    }
+    let mut last_proc = None;
+    for stock in eriscamera_film::builtin_films() {
+        if last_proc != Some(stock.process) {
+            film_menu.addItem(&NSMenuItem::separatorItem(mtm));
+            last_proc = Some(stock.process);
+        }
+        let w = Rc::downgrade(ctrl);
+        let id = stock.id.clone();
+        let label = format!("{} · {} (ISO {})", stock.process.short_label(), stock.full_name, stock.iso);
+        add_item(
+            &film_menu,
+            &label,
+            "",
+            NSEventModifierFlags::empty(),
+            Box::new(move || {
+                if let Some(c) = w.upgrade() {
+                    c.handle_ui_action(UiAction::SelectFilm(Some(id.clone())));
+                }
+            }),
+        );
+    }
+    film_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    for stock in eriscamera_film::exotic_films() {
+        let w = Rc::downgrade(ctrl);
+        let id = stock.id.clone();
+        let label = format!("Lab · {} (ISO {})", stock.full_name, stock.iso);
+        add_item(
+            &film_menu,
+            &label,
+            "",
+            NSEventModifierFlags::empty(),
+            Box::new(move || {
+                if let Some(c) = w.upgrade() {
+                    c.handle_ui_action(UiAction::SelectFilm(Some(id.clone())));
+                }
+            }),
+        );
+    }
+    film_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    {
+        let w = Rc::downgrade(ctrl);
+        add_item(
+            &film_menu,
+            "Import Film (.erisfilm)…",
+            "",
+            NSEventModifierFlags::empty(),
+            Box::new(move || {
+                if let Some(c) = w.upgrade() {
+                    c.handle_ui_action(UiAction::ImportFilm);
+                }
+            }),
+        );
+    }
+    {
+        let w = Rc::downgrade(ctrl);
+        add_item(
+            &film_menu,
+            "Export Current Film (.erisfilm)…",
+            "",
+            NSEventModifierFlags::empty(),
+            Box::new(move || {
+                if let Some(c) = w.upgrade() {
+                    c.handle_ui_action(UiAction::ExportFilm);
+                }
+            }),
+        );
+    }
+    film_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    {
+        let w = Rc::downgrade(ctrl);
+        add_item(
+            &film_menu,
+            "Save Film H&D & Emulsion Diagram…",
+            "",
+            NSEventModifierFlags::empty(),
+            Box::new(move || {
+                if let Some(c) = w.upgrade() {
+                    c.handle_ui_action(UiAction::SaveFilmDiagram);
+                }
+            }),
+        );
+    }
+    {
+        let w = Rc::downgrade(ctrl);
+        add_item(
+            &film_menu,
+            "Reset Film Settings",
+            "",
+            NSEventModifierFlags::empty(),
+            Box::new(move || {
+                if let Some(c) = w.upgrade() {
+                    c.handle_ui_action(UiAction::ResetFilm);
+                }
+            }),
+        );
+    }
+    film_item.setSubmenu(Some(&film_menu));
+    main_menu.addItem(&film_item);
+
     app.setMainMenu(Some(&main_menu));
     actions
 }

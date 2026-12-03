@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use eriscamera_image::LinearRgbImage;
+use eriscamera_image::{EmbeddedDepthData, LinearRgbImage};
 
 use crate::error::DepthError;
 use crate::math::{MAX_DEPTH_M, MIN_DEPTH_M, guided_upsample_depth, resize_plane_bilinear};
@@ -64,6 +64,33 @@ impl DepthEstimator for SyntheticDepthEstimator {
 
         Ok(DepthMap::from_meters(image.width, image.height, meters, focal_px, focal_source, self.name(), elapsed_ms))
     }
+}
+
+/// Converts a container-embedded auxiliary depth/disparity plane (e.g. Apple iPhone Portrait
+/// dual-camera disparity or LiDAR metric depth) into a full-resolution [`DepthMap`] using
+/// edge-aware guided upsampling onto `image`.
+pub fn depth_map_from_embedded(
+    embedded: &EmbeddedDepthData,
+    image: &LinearRgbImage,
+    f_px_hint: Option<f32>,
+    guided_upsample: bool,
+) -> Result<DepthMap, DepthError> {
+    validate_image(image)?;
+    if embedded.width == 0
+        || embedded.height == 0
+        || embedded.meters.len() != (embedded.width as usize) * (embedded.height as usize)
+    {
+        return Err(DepthError::InvalidInput("embedded depth plane has invalid dimensions".into()));
+    }
+    let started = Instant::now();
+    let meters = if embedded.width == image.width && embedded.height == image.height {
+        embedded.meters.iter().map(|&d| d.clamp(MIN_DEPTH_M, MAX_DEPTH_M)).collect()
+    } else {
+        finalize_depth_plane(image, &embedded.meters, embedded.width, embedded.height, guided_upsample)
+    };
+    let (focal_px, focal_source) = resolve_fallback_focal(image, f_px_hint);
+    let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+    Ok(DepthMap::from_meters(image.width, image.height, meters, focal_px, focal_source, &embedded.label, elapsed_ms))
 }
 
 fn validate_image(image: &LinearRgbImage) -> Result<(), DepthError> {

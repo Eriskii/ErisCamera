@@ -10,11 +10,14 @@ pub mod session;
 
 pub use banner::{
     BANNER_BG_RGBA, BannerSpec, banner_diagram_sizes, compose_lens_banner_rgba8, prepend_banner_linear,
-    prepend_banner_rgba8, recommended_banner_height, render_lens_banner_rgba8,
+    prepend_banner_rgba8, recommended_banner_height, render_lens_and_film_banner_rgba8, render_lens_banner_rgba8,
 };
-pub use config::{AppConfig, CONFIG_VERSION, DATA_DIR_ENV, app_support_dir, custom_lenses_dir, psf_cache_dir};
+pub use config::{
+    AppConfig, CONFIG_VERSION, DATA_DIR_ENV, app_support_dir, custom_films_dir, custom_lenses_dir, psf_cache_dir,
+};
 pub use engine::{
-    ErisCameraEngine, estimate_depth_for_image, next_photo_id, psf_config_for, psf_config_for_with_materials,
+    ErisCameraEngine, estimate_depth_for_image, estimate_depth_for_image_with_embedded, next_photo_id, psf_config_for,
+    psf_config_for_with_materials,
 };
 pub use error::CoreError;
 pub use psf_cache::{PsfAtlasCache, quantize_f_stop, quantize_focus_distance_m};
@@ -236,8 +239,9 @@ bokeh_quality = "Interactive"
             orientation: eriscamera_image::Orientation::Normal,
             is_raw: false,
             format_label: "JPEG".to_string(),
+            ..eriscamera_image::PhotoMetadata::default()
         };
-        let photo = eriscamera_image::DecodedPhoto { image: img, metadata };
+        let photo = eriscamera_image::DecodedPhoto { image: img, metadata, embedded_depth: None };
         let depth = DepthMap::from_meters(w, h, meters, w as f32, FocalSource::Exif, "TestDepth", 0.1);
         PhotoSession::new(next_photo_id(), None, "test.jpg".to_string(), photo, depth, false, &engine.config)
     }
@@ -550,6 +554,54 @@ bokeh_quality = "Interactive"
         assert_eq!(atlas_ideal.material_tint_rgb, [1.0, 1.0, 1.0]);
         assert!((atlas_ideal.material_haze - 0.0).abs() < 1e-6);
         assert!((atlas_ideal.material_blur_mm - 0.0).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_wires_exif_subject_distance_native_blur_dng_opcodes_and_film_cache() {
+        let dir = unique_temp_dir("exif-and-film");
+        let mut engine = ErisCameraEngine::with_dirs(
+            AppConfig::default(),
+            ModelRegistry::new(dir.join("models")),
+            PsfAtlasCache::new(Some(dir.join("psf"))),
+        );
+        assert_eq!(engine.films().len(), 16);
+
+        let mut session = make_test_session(&engine, 160, 108);
+        session.full_photo.metadata.native_lens_correction = Some(eriscamera_image::NativeLensCorrection {
+            vignette_k: [0.35, 0.12, 0.0, 0.0, 0.0],
+            vignette_center: [0.5, 0.5],
+            distortion_k: [1.01, -0.04, 0.01, 0.0],
+            estimated_corner_falloff: 0.32,
+            source: "DNG OpcodeList".to_string(),
+        });
+
+        let p0 = session.build_render_params(eriscamera_render::BokehQuality::Interactive);
+        assert!((p0.source_f_number - 1.4).abs() < 1e-4);
+        assert!((p0.source_crop_factor - 1.0).abs() < 1e-4);
+        assert!(p0.subtract_native_blur);
+        assert!(p0.compensate_taking_lens);
+        assert!((p0.native_vignette_k[0] - 0.35).abs() < 1e-4);
+        assert!((p0.native_distortion_k[1] - (-0.04)).abs() < 1e-4);
+        assert!(!p0.film_enabled);
+
+        // Selecting a film stock enables Pass 5, updates header & export metadata, and caches GPU package.
+        assert!(session.select_film(Some("cinestill-800t")));
+        assert_eq!(session.header_title(), "PLANAR 50 · f/1.4 · CINESTILL 800T");
+        let p_film = session.build_render_params(eriscamera_render::BokehQuality::Interactive);
+        assert!(p_film.film_enabled);
+        let export_md = session.export_metadata();
+        assert!(export_md.preserve_exif);
+        assert!(export_md.emulated_lens_note.as_deref().unwrap().contains("CineStill 800T"));
+
+        let pkg1 = engine.film_package_for_session(&session).expect("film pkg 1");
+        let pkg2 = engine.film_package_for_session(&session).expect("film pkg 2");
+        assert!(std::sync::Arc::ptr_eq(&pkg1, &pkg2));
+
+        session.film_settings.push_pull_stops = 1.5;
+        let pkg3 = engine.film_package_for_session(&session).expect("film pkg 3");
+        assert!(!std::sync::Arc::ptr_eq(&pkg1, &pkg3));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

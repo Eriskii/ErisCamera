@@ -3,6 +3,7 @@
 #![cfg(target_os = "macos")]
 
 pub mod controls;
+pub mod film_editor;
 pub mod inspector;
 pub mod lens_editor;
 pub mod lens_picker;

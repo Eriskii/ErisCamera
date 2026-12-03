@@ -10,7 +10,11 @@ use std::time::Instant;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use eriscamera_core::{AppConfig, DepthEngineChoice, ErisCameraEngine, FocusPoint, MAX_FOCUS_POINTS, PhotoSession};
 use eriscamera_depth::{DepthModelVariant, DepthResolution, DistanceMapping, ModelComponent, ModelRegistry};
-use eriscamera_image::{ColorSpace, ExportFormat, ToneMapCurve, is_supported_extension};
+use eriscamera_film::{
+    AntiHalationBacking, FilmFormat, FilmOutputMode, FilmProcessSettings, FilmStock, builtin_films, exotic_films,
+    find_film, load_erisfilm, render_film_diagram_png,
+};
+use eriscamera_image::{ColorSpace, ExportFormat, RawDecodeMode, ToneMapCurve, is_supported_extension};
 use eriscamera_optics::{
     Lens3dCamera, LensPrescription, SpectralTarget, all_catalog_lenses, builtin_lenses, distortion_curve,
     estimate_lens_mass, exotic_lenses, find_lens, render_lens_3d_png, render_psf_gallery_png, render_ray_diagram_png,
@@ -128,6 +132,37 @@ pub enum Command {
     /// Print the optical specification table for all built-in classic, exotic, and custom lenses.
     Lenses,
 
+    /// Print the sensitometric specification table for all built-in, experimental Film Lab, and custom film stocks.
+    Films,
+
+    /// Render a sensitometric H&D characteristic curve and multi-layer emulsion cross-section PNG.
+    #[command(name = "film-diagram")]
+    FilmDiagram {
+        /// Film stock ID, alias, or path to a `.erisfilm` / `.json` file (run `eriscamera films` to list stocks).
+        #[arg(long, default_value = "cinestill-800t")]
+        film: String,
+
+        /// Destination PNG path.
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Push/pull development stops (`-2.0..=+3.0`).
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        push: f32,
+
+        /// Strip anti-halation remjet backing (simulates CineStill-style ECN-2 -> C-41 TIR halation).
+        #[arg(long = "strip-remjet")]
+        strip_remjet: bool,
+
+        /// Output PNG width in pixels.
+        #[arg(long, default_value_t = 960)]
+        width: u32,
+
+        /// Output PNG height in pixels.
+        #[arg(long, default_value_t = 540)]
+        height: u32,
+    },
+
     /// Inspect and download Apple Depth Pro 2 Core ML model packages.
     Models(ModelsArgs),
 
@@ -221,6 +256,7 @@ pub enum DepthArg {
     B,
     L,
     H,
+    Embedded,
     Synthetic,
 }
 
@@ -232,6 +268,7 @@ impl From<DepthArg> for DepthEngineChoice {
             DepthArg::B => Self::DepthPro2(DepthModelVariant::Base),
             DepthArg::L => Self::DepthPro2(DepthModelVariant::Large),
             DepthArg::H => Self::DepthPro2(DepthModelVariant::Huge),
+            DepthArg::Embedded => Self::Embedded,
             DepthArg::Synthetic => Self::Synthetic,
         }
     }
@@ -281,6 +318,9 @@ pub enum FormatArg {
     Png8,
     Png16,
     Tiff16,
+    Tiff32,
+    Dng,
+    Dng32,
 }
 
 impl FormatArg {
@@ -289,7 +329,8 @@ impl FormatArg {
             Self::Jpeg => "jpg",
             Self::Heic => "heic",
             Self::Png16 | Self::Png8 => "png",
-            Self::Tiff16 => "tiff",
+            Self::Tiff16 | Self::Tiff32 => "tiff",
+            Self::Dng | Self::Dng32 => "dng",
         }
     }
 
@@ -300,6 +341,72 @@ impl FormatArg {
             Self::Png8 => ExportFormat::Png8,
             Self::Png16 => ExportFormat::Png16,
             Self::Tiff16 => ExportFormat::Tiff16,
+            Self::Tiff32 => ExportFormat::Tiff32Float,
+            Self::Dng => ExportFormat::Dng16,
+            Self::Dng32 => ExportFormat::DngFloat32,
+        }
+    }
+}
+
+/// CLI flag values for RAW decode mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RawModeArg {
+    Linear,
+    Apple,
+}
+
+impl From<RawModeArg> for RawDecodeMode {
+    fn from(v: RawModeArg) -> Self {
+        match v {
+            RawModeArg::Linear => Self::LinearPassThrough,
+            RawModeArg::Apple => Self::AppleCalibrated,
+        }
+    }
+}
+
+/// CLI flag values for physical film gate format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FilmFormatArg {
+    #[value(name = "half")]
+    Half,
+    #[value(name = "cine35")]
+    Cine35,
+    #[value(name = "35mm")]
+    Mm35,
+    #[value(name = "6x7")]
+    Mf6x7,
+    #[value(name = "4x5")]
+    Lf4x5,
+}
+
+impl From<FilmFormatArg> for FilmFormat {
+    fn from(v: FilmFormatArg) -> Self {
+        match v {
+            FilmFormatArg::Half => Self::HalfFrame,
+            FilmFormatArg::Cine35 => Self::Cinema35mm,
+            FilmFormatArg::Mm35 => Self::FullFrame35mm,
+            FilmFormatArg::Mf6x7 => Self::MediumFormat6x7,
+            FilmFormatArg::Lf4x5 => Self::LargeFormat4x5,
+        }
+    }
+}
+
+/// CLI flag values for film print / scanner output mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FilmOutputArg {
+    Noritsu,
+    Frontier,
+    Ra4,
+    Negative,
+}
+
+impl From<FilmOutputArg> for FilmOutputMode {
+    fn from(v: FilmOutputArg) -> Self {
+        match v {
+            FilmOutputArg::Noritsu => Self::NoritsuScan,
+            FilmOutputArg::Frontier => Self::FrontierScan,
+            FilmOutputArg::Ra4 => Self::Ra4Print,
+            FilmOutputArg::Negative => Self::RawNegative,
         }
     }
 }
@@ -448,6 +555,50 @@ pub struct OpticalCliArgs {
     /// Prepend a matte-black gallery top banner showing lens specs, weight, 2D slice, and 3D iso.
     #[arg(long)]
     pub banner: bool,
+
+    /// RAW/DNG decode strategy (`linear` pure unclipped pass-through vs `apple` calibrated ImageIO).
+    #[arg(long = "raw-mode", value_enum, default_value_t = RawModeArg::Linear)]
+    pub raw_mode: RawModeArg,
+
+    /// Disable quadrature subtraction of the taking camera's native EXIF aperture blur.
+    #[arg(long = "no-native-blur-subtraction")]
+    pub no_native_blur_subtraction: bool,
+
+    /// Disable DNG `OpcodeList` compensation for the taking lens's native vignetting & distortion.
+    #[arg(long = "no-lens-compensation")]
+    pub no_lens_compensation: bool,
+
+    /// Strip original EXIF & GPS metadata from exported files.
+    #[arg(long = "no-exif")]
+    pub no_exif: bool,
+
+    /// Physical photographic film stock ID, alias, or `.erisfilm` path (run `eriscamera films` to list all stocks).
+    #[arg(long)]
+    pub film: Option<String>,
+
+    /// Film gate format controlling physical grain & halation scale (`half`, `cine35`, `35mm`, `6x7`, `4x5`).
+    #[arg(long = "film-format", value_enum, default_value_t = FilmFormatArg::Mm35)]
+    pub film_format: FilmFormatArg,
+
+    /// Push/pull photochemical development in stops (`-2.0..=+3.0`).
+    #[arg(long = "film-push", default_value_t = 0.0, allow_hyphen_values = true)]
+    pub film_push: f32,
+
+    /// Film lab scan / darkroom print mode (`noritsu`, `frontier`, `ra4`, `negative`).
+    #[arg(long = "film-output", value_enum, default_value_t = FilmOutputArg::Noritsu)]
+    pub film_output: FilmOutputArg,
+
+    /// Strip anti-halation remjet backing on ECN-2 cinema stocks for CineStill-style red TIR halation.
+    #[arg(long = "strip-remjet")]
+    pub strip_remjet: bool,
+
+    /// Physical ray-traced halation intensity multiplier (`0.0..=2.5`, default `1.0`).
+    #[arg(long = "halation-strength", default_value_t = 1.0)]
+    pub halation_strength: f32,
+
+    /// Physical silver-halide / dye-cloud film grain intensity multiplier (`0.0..=2.0`, default `1.0`).
+    #[arg(long = "film-grain", default_value_t = 1.0)]
+    pub film_grain: f32,
 }
 
 /// Arguments for `eriscamera render`.
@@ -552,6 +703,13 @@ pub fn run_command(command: Command) -> Result<(), String> {
         Command::Lenses => {
             print!("{}", format_lenses_table());
             Ok(())
+        }
+        Command::Films => {
+            print!("{}", format_films_table());
+            Ok(())
+        }
+        Command::FilmDiagram { film, output, push, strip_remjet, width, height } => {
+            cmd_film_diagram(&film, &output, push, strip_remjet, width, height)
         }
         Command::Models(args) => cmd_models(args),
         Command::Snapshot { photo, output, lens, aperture, picker, filter } => {
@@ -660,12 +818,66 @@ pub fn resolve_lens_arg(lens_arg: &str) -> Result<Option<LensPrescription>, Stri
     ))
 }
 
+/// Resolves a CLI `--film` string into `Ok(None)` for digital sensor or `Ok(Some(FilmStock))`.
+///
+/// Accepts:
+/// - `""`, `"none"`, `"off"`, or `"digital"`
+/// - Any built-in classic or experimental Film Lab stock ID or alias
+/// - A file path to a `.erisfilm` or `.json` custom film file
+/// - A saved custom film ID in ErisCamera's custom films library
+pub fn resolve_film_arg(film_arg: &str) -> Result<Option<FilmStock>, String> {
+    let trimmed = film_arg.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("digital")
+    {
+        return Ok(None);
+    }
+
+    // 1. Check built-in calibrated + experimental Film Lab stocks and aliases first.
+    if let Some(stock) = find_film(trimmed) {
+        return Ok(Some(stock));
+    }
+
+    // 2. Check explicit `.erisfilm` / `.json` file paths.
+    let path = Path::new(trimmed);
+    let looks_like_file = path.exists()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("erisfilm") || ext.eq_ignore_ascii_case("json"));
+    if looks_like_file {
+        if !path.is_file() {
+            return Err(format!("film file not found: {}", path.display()));
+        }
+        return load_erisfilm(path)
+            .map(Some)
+            .map_err(|e| format!("failed to load film file '{}': {e}", path.display()));
+    }
+
+    // 3. Check user-saved custom films in ErisCamera's library.
+    let engine = ErisCameraEngine::default();
+    if let Some(custom) = engine.find_any_film(trimmed) {
+        return Ok(Some(custom));
+    }
+
+    let valid: Vec<String> = builtin_films().into_iter().chain(exotic_films()).map(|f| f.id).collect();
+    Err(format!(
+        "unknown film stock '{film_arg}'. Valid film IDs: {}, none, or a path to a .erisfilm file",
+        valid.join(", ")
+    ))
+}
+
 fn infer_export_format(path: &Path, explicit: Option<FormatArg>, quality: u8) -> ExportFormat {
     if let Some(fmt) = explicit {
         return fmt.to_export_format(quality);
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
+        "dng" => ExportFormat::Dng16,
         "heic" | "heif" | "hif" => ExportFormat::Heic { quality: quality.clamp(1, 100) },
         "jpg" | "jpeg" => ExportFormat::Jpeg { quality: quality.clamp(1, 100) },
         "png" => ExportFormat::Png8,
@@ -749,6 +961,26 @@ fn apply_optical_args(session: &mut PhotoSession, opts: &OpticalCliArgs) -> Resu
         session.character.exposure_ev = v.clamp(-3.0, 3.0);
     }
 
+    session.raw_decode_mode = opts.raw_mode.into();
+    session.subtract_native_blur = !opts.no_native_blur_subtraction;
+    session.compensate_taking_lens = !opts.no_lens_compensation;
+    session.preserve_exif_on_export = !opts.no_exif;
+
+    if let Some(film_arg) = opts.film.as_deref() {
+        match resolve_film_arg(film_arg)? {
+            Some(stock) => session.select_film_stock(stock),
+            None => {
+                session.select_film(None);
+            }
+        }
+    }
+    session.film_settings.format = opts.film_format.into();
+    session.film_settings.push_pull_stops = opts.film_push.clamp(-2.0, 3.0);
+    session.film_settings.output_mode = opts.film_output.into();
+    session.film_settings.strip_remjet = opts.strip_remjet;
+    session.film_settings.halation_strength = opts.halation_strength.clamp(0.0, 2.5);
+    session.film_settings.grain_strength = opts.film_grain.clamp(0.0, 2.0);
+
     Ok(())
 }
 
@@ -773,6 +1005,10 @@ fn build_engine_for_cli(opts: &OpticalCliArgs) -> ErisCameraEngine {
     cfg.output_color_space = opts.color_space.into();
     cfg.distance_mapping = opts.mapping.into();
     cfg.realistic_materials = !opts.ideal_materials;
+    cfg.raw_decode_mode = opts.raw_mode.into();
+    cfg.subtract_native_blur = !opts.no_native_blur_subtraction;
+    cfg.compensate_taking_lens = !opts.no_lens_compensation;
+    cfg.preserve_exif_on_export = !opts.no_exif;
     if let DepthArg::S = opts.depth {
         cfg.depth_model = DepthModelVariant::Small;
     } else if let DepthArg::B = opts.depth {
@@ -786,8 +1022,11 @@ fn build_engine_for_cli(opts: &OpticalCliArgs) -> ErisCameraEngine {
 }
 
 fn cmd_render(args: RenderArgs) -> Result<(), String> {
-    // Validate lens ID early before initializing Metal or loading files.
+    // Validate lens & film IDs early before initializing Metal or loading files.
     let _ = resolve_lens_arg(&args.optical.lens)?;
+    if let Some(film) = args.optical.film.as_deref() {
+        let _ = resolve_film_arg(film)?;
+    }
 
     let wall = Instant::now();
     let mut engine = build_engine_for_cli(&args.optical);
@@ -821,6 +1060,9 @@ fn cmd_batch(args: BatchArgs) -> Result<(), String> {
         return Err(format!("input directory does not exist: {}", args.input_dir.display()));
     }
     let _ = resolve_lens_arg(&args.optical.lens)?;
+    if let Some(film) = args.optical.film.as_deref() {
+        let _ = resolve_film_arg(film)?;
+    }
 
     let mut inputs: Vec<PathBuf> = fs::read_dir(&args.input_dir)
         .map_err(|e| format!("failed to scan {}: {e}", args.input_dir.display()))?
@@ -974,6 +1216,88 @@ fn cmd_lens_3d(
         weight,
         camera.yaw_deg,
         camera.pitch_deg,
+        png.len() / 1024,
+        output.display()
+    );
+    Ok(())
+}
+
+/// Formats the aligned sensitometric specification table for all built-in, experimental Film Lab,
+/// and user-saved custom `.erisfilm` stocks.
+pub fn format_films_table() -> String {
+    let engine = ErisCameraEngine::default();
+    format_films_table_with_custom(engine.custom_films())
+}
+
+/// Formats the aligned sensitometric specification table with an explicit slice of custom films.
+pub fn format_films_table_with_custom(custom_films: &[FilmStock]) -> String {
+    let mut out = String::new();
+    append_film_section(&mut out, "BUILT-IN PHOTOGRAPHIC FILM STOCKS (16 CALIBRATED EMULSIONS)", &builtin_films());
+    out.push('\n');
+    append_film_section(&mut out, "EXPERIMENTAL FILM LAB STOCKS (8 EXOTIC / HISTORICAL EMULSIONS)", &exotic_films());
+    if !custom_films.is_empty() {
+        out.push('\n');
+        append_film_section(&mut out, "CUSTOM FILM STOCKS (.erisfilm)", custom_films);
+    }
+    out
+}
+
+fn append_film_section(out: &mut String, title: &str, stocks: &[FilmStock]) {
+    out.push_str(&format!("{title}\n"));
+    out.push_str(&format!(
+        "{:<24} {:<28} {:<7} {:>5} {:>7} {:<16} {:<18} {:>5}  {}\n",
+        "ID", "STOCK", "PROC", "ISO", "BALANCE", "BACKING", "CRYSTAL", "RMS", "GRAIN"
+    ));
+    out.push_str(&"-".repeat(138));
+    out.push('\n');
+    for f in stocks {
+        let backing = match f.emulsion.anti_halation_backing {
+            AntiHalationBacking::Remjet { .. } => "Remjet (Carbon)",
+            AntiHalationBacking::DyedBase { .. } => "Dyed AHU Base",
+            AntiHalationBacking::StrippedAir => "Stripped (TIR!)",
+            AntiHalationBacking::Mirror { .. } => "Silver Mirror!",
+        };
+        let bal = if f.balance_kelvin <= 3500 {
+            format!("{}K T", f.balance_kelvin)
+        } else {
+            format!("{}K D", f.balance_kelvin)
+        };
+        out.push_str(&format!(
+            "{:<24} {:<28} {:<7} {:>5} {:>7} {:<16} {:<18} {:>5.1}  {}\n",
+            f.id,
+            f.full_name.chars().take(28).collect::<String>(),
+            f.process.short_label(),
+            f.iso,
+            bal,
+            backing,
+            f.crystal_material.short_label().chars().take(18).collect::<String>(),
+            f.grain_spec.rms_granularity,
+            f.grain_spec.morphology.label(),
+        ));
+    }
+}
+
+fn cmd_film_diagram(
+    film_arg: &str,
+    output: &Path,
+    push: f32,
+    strip_remjet: bool,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    let stock = resolve_film_arg(film_arg)?
+        .ok_or_else(|| "film-diagram requires a physical film stock ID or .erisfilm path, not 'none'".to_string())?;
+    let settings =
+        FilmProcessSettings { push_pull_stops: push.clamp(-2.0, 3.0), strip_remjet, ..FilmProcessSettings::default() };
+    let png = render_film_diagram_png(&stock, &settings, width, height).map_err(|e| e.to_string())?;
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    fs::write(output, &png).map_err(|e| format!("failed to write {}: {e}", output.display()))?;
+    println!(
+        "Wrote sensitometric H&D & emulsion cross-section for {} (push {:+.1} EV, strip_remjet={strip_remjet}, {width}×{height}, {} KB) -> {}",
+        stock.full_name,
+        settings.push_pull_stops,
         png.len() / 1024,
         output.display()
     );
@@ -1387,14 +1711,10 @@ mod tests {
             focal_length_mm: Some(50.0),
             focal_length_35mm_equiv: Some(50.0),
             f_number: Some(1.4),
-            exposure_time_s: None,
-            iso: None,
-            camera_make: None,
-            camera_model: None,
-            lens_model: None,
             orientation: eriscamera_image::Orientation::Normal,
             is_raw: false,
             format_label: "JPEG".to_string(),
+            ..Default::default()
         };
         let depth = eriscamera_depth::DepthMap::from_meters(
             128,
@@ -1409,7 +1729,7 @@ mod tests {
             eriscamera_core::next_photo_id(),
             None,
             "test.jpg".to_string(),
-            eriscamera_image::DecodedPhoto { image: img, metadata },
+            eriscamera_image::DecodedPhoto { image: img, metadata, embedded_depth: None },
             depth,
             false,
             &engine.config,
@@ -1683,5 +2003,117 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("bypass"), "expected bypass rejection, got: {err}");
+    }
+
+    #[test]
+    fn parse_raw_exif_and_film_cli_flags_and_film_diagram() {
+        let cli = Cli::try_parse_from([
+            "eriscamera",
+            "render",
+            "raw_input.arw",
+            "-o",
+            "out.dng",
+            "--format",
+            "dng32",
+            "--raw-mode",
+            "linear",
+            "--depth",
+            "embedded",
+            "--no-native-blur-subtraction",
+            "--no-lens-compensation",
+            "--no-exif",
+            "--film",
+            "cinestill",
+            "--film-format",
+            "6x7",
+            "--film-push",
+            "+1.5",
+            "--film-output",
+            "frontier",
+            "--strip-remjet",
+            "--halation-strength",
+            "1.4",
+            "--film-grain",
+            "0.8",
+        ])
+        .expect("parse raw/exif/film render args");
+
+        let Some(Command::Render(r)) = cli.command else { panic!("expected Render command") };
+        assert_eq!(r.optical.format, Some(FormatArg::Dng32));
+        assert_eq!(r.optical.raw_mode, RawModeArg::Linear);
+        assert_eq!(r.optical.depth, DepthArg::Embedded);
+        assert!(r.optical.no_native_blur_subtraction);
+        assert!(r.optical.no_lens_compensation);
+        assert!(r.optical.no_exif);
+        assert_eq!(r.optical.film.as_deref(), Some("cinestill"));
+        assert_eq!(r.optical.film_format, FilmFormatArg::Mf6x7);
+        assert!((r.optical.film_push - 1.5).abs() < 1e-4);
+        assert_eq!(r.optical.film_output, FilmOutputArg::Frontier);
+        assert!(r.optical.strip_remjet);
+
+        let engine = ErisCameraEngine::default();
+        let mut session = make_cli_test_session(&engine);
+        apply_optical_args(&mut session, &r.optical).expect("apply raw/exif/film args");
+        assert!(!session.subtract_native_blur);
+        assert!(!session.compensate_taking_lens);
+        assert!(!session.preserve_exif_on_export);
+        assert_eq!(session.selected_film_id.as_deref(), Some("cinestill-800t"));
+        assert_eq!(session.film_settings.format, FilmFormat::MediumFormat6x7);
+        assert_eq!(session.film_settings.output_mode, FilmOutputMode::FrontierScan);
+        assert!(session.film_settings.strip_remjet);
+
+        // Verify `.dng` extension auto-infers Dng16.
+        assert_eq!(infer_export_format(Path::new("out.dng"), None, 92), ExportFormat::Dng16);
+
+        // Verify `films` table & `film-diagram` execution across built-in, exotic lab, & custom `.erisfilm`.
+        let mut custom_film = eriscamera_film::FilmStock::randomize_wacky(42);
+        custom_film.id = "cli-custom-lab-film".to_string();
+        custom_film.full_name = "CLI Custom Lab Film 320".to_string();
+        let film_file = temp_out("custom.erisfilm");
+        eriscamera_film::save_erisfilm(&custom_film, &film_file).expect("save temp .erisfilm");
+
+        assert!(resolve_film_arg("none").unwrap().is_none());
+        assert_eq!(resolve_film_arg("aerochrome").unwrap().unwrap().id, "kodak-aerochrome-ir");
+        assert_eq!(resolve_film_arg("cyanotype").unwrap().unwrap().id, "cyanotype-1842");
+        assert_eq!(resolve_film_arg("uranotype").unwrap().unwrap().id, "uranotype-1858");
+        assert_eq!(resolve_film_arg("perovskite").unwrap().unwrap().id, "perovskite-qdot-1600");
+        assert_eq!(resolve_film_arg("cheddar").unwrap().unwrap().id, "cheddarchrome-200");
+        assert_eq!(resolve_film_arg("purple").unwrap().unwrap().id, "lomo-purple-400");
+        assert_eq!(resolve_film_arg(&film_file.to_string_lossy()).unwrap().unwrap().id, "cli-custom-lab-film");
+        assert!(resolve_film_arg("/tmp/definitely-missing-stock.erisfilm").unwrap_err().contains("not found"));
+
+        let films_tbl = format_films_table_with_custom(&[custom_film]);
+        for needle in [
+            "kodak-portra-400",
+            "cinestill-800t",
+            "fuji-velvia-50",
+            "kodak-trix-400",
+            "Stripped (TIR!)",
+            "EXPERIMENTAL FILM LAB STOCKS",
+            "kodak-aerochrome-ir",
+            "cyanotype-1842",
+            "uranotype-1858",
+            "perovskite-qdot-1600",
+            "cheddarchrome-200",
+            "Silver Mirror!",
+            "CUSTOM FILM STOCKS",
+            "cli-custom-lab-film",
+        ] {
+            assert!(films_tbl.contains(needle), "films table missing '{needle}':\n{films_tbl}");
+        }
+        let diag_path = temp_out("film-diag.png");
+        run_command(Command::FilmDiagram {
+            film: film_file.to_string_lossy().to_string(),
+            output: diag_path.clone(),
+            push: 1.0,
+            strip_remjet: false,
+            width: 480,
+            height: 270,
+        })
+        .expect("film-diagram execution from .erisfilm");
+        let bytes = fs::read(&diag_path).expect("read film diagram");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let _ = fs::remove_file(&diag_path);
+        let _ = fs::remove_file(&film_file);
     }
 }

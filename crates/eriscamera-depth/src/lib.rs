@@ -11,7 +11,7 @@ pub mod types;
 #[cfg(target_os = "macos")]
 pub use coreml::CoreMlDepthPro2;
 pub use error::DepthError;
-pub use fallback::SyntheticDepthEstimator;
+pub use fallback::{SyntheticDepthEstimator, depth_map_from_embedded};
 pub use math::{
     FULL_FRAME_DIAGONAL_MM, MAX_DEPTH_M, MIN_DEPTH_M, PreparedFrame, guided_upsample_depth, inverse_depth_to_meters,
     map_depth_for_lens, prepare_letterboxed_tensor, prepare_letterboxed_tensor_f32, resize_plane_bilinear,
@@ -364,6 +364,26 @@ mod tests {
         noisy.meters[10 * 21 + 10] = 50.0; // Single hot outlier right under reticle center!
         let robust = noisy.sample_robust_focus_meters(0.5, 0.5);
         assert!((robust - 2.0).abs() < 1e-4, "median filter should reject spike, got {robust}");
+
+        // Verify `depth_map_from_embedded` upsamples an auxiliary LiDAR/Portrait plane cleanly.
+        let mut low_meters = vec![0.0f32; 30 * 22];
+        for y in 0..22 {
+            for x in 0..30 {
+                low_meters[y * 30 + x] = if x < 15 { 1.2 } else { 4.8 };
+            }
+        }
+        let embedded = eriscamera_image::EmbeddedDepthData {
+            width: 30,
+            height: 22,
+            meters: low_meters,
+            is_direct_depth: true,
+            label: "Embedded Depth (LiDAR)".to_string(),
+        };
+        let emb_map = depth_map_from_embedded(&embedded, &img, Some(105.0), true).unwrap();
+        assert_eq!((emb_map.width, emb_map.height), (120, 90));
+        assert_eq!(emb_map.backend_name, "Embedded Depth (LiDAR)");
+        assert!(emb_map.sample_meters(0.15, 0.5) < 1.8);
+        assert!(emb_map.sample_meters(0.85, 0.5) > 4.0);
     }
 
     #[cfg(target_os = "macos")]

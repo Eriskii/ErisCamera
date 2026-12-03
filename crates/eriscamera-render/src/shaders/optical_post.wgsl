@@ -51,14 +51,16 @@ struct OpticalPostUniforms {
     material_tint_r: f32,
     material_tint_g: f32,
     material_tint_b: f32,
-    _pad_post0: f32,
+    linear_passthrough: u32,
 
     material_scatter_r: f32,
     material_scatter_g: f32,
     material_scatter_b: f32,
-    _pad_post1: f32,
+    compensate_taking_lens: u32,
 
     focus_planes: array<vec4<f32>, 4>,
+    native_vignette_k: vec4<f32>,
+    native_distortion_k: vec4<f32>,
 };
 
 struct PsfAtlasHeader {
@@ -448,14 +450,36 @@ fn evaluate_rendered_linear(coord: vec2<i32>, pixel_xy: vec2<f32>, uv: vec2<f32>
         let vig_curve = rc.x;
         let dist_curve = rc.y;
 
+        // Step 0: Optional DNG WarpRectilinear taking-lens distortion neutralization so the
+        // emulated lens's radial distortion replaces (rather than stacks on top of) the taking lens.
+        if (u.compensate_taking_lens != 0u) {
+            let dk = u.native_distortion_k;
+            let has_dk = (abs(dk.x) > 1e-4 && abs(dk.x - 1.0) > 1e-4)
+                || abs(dk.y) > 1e-4
+                || abs(dk.z) > 1e-4
+                || abs(dk.w) > 1e-4;
+            if (has_dk) {
+                let kr0 = select(dk.x, 1.0, abs(dk.x) < 1e-4);
+                let r2 = field_h * field_h;
+                let r4 = r2 * r2;
+                let r6 = r4 * r2;
+                let scale = clamp(kr0 + dk.y * r2 + dk.z * r4 + dk.w * r6, 0.72, 1.32);
+                let p_undist = p_rel * scale;
+                sample_uv = clamp((p_undist + center) / dims, vec2<f32>(0.0), vec2<f32>(1.0));
+                needs_resample = true;
+            }
+        }
+
         // Step 1: Ray-traced radial barrel/pincushion distortion with overscan safety so corners never clip black.
         if (abs(u.distortion_strength) > 1e-4 && abs(dist_curve) > 1e-6) {
             let d = clamp(dist_curve * u.distortion_strength, -0.25, 0.25);
-            let p_src = p_rel / ((1.0 + d) * max(u.distortion_overscan, 1.0));
+            let p_cur = sample_uv * dims - center;
+            let p_src = p_cur / ((1.0 + d) * max(u.distortion_overscan, 1.0));
             sample_uv = clamp((p_src + center) / dims, vec2<f32>(0.0), vec2<f32>(1.0));
             needs_resample = true;
         } else if (u.distortion_overscan > 1.0001) {
-            let p_src = p_rel / u.distortion_overscan;
+            let p_cur = sample_uv * dims - center;
+            let p_src = p_cur / u.distortion_overscan;
             sample_uv = clamp((p_src + center) / dims, vec2<f32>(0.0), vec2<f32>(1.0));
             needs_resample = true;
         }
@@ -687,11 +711,26 @@ fn evaluate_rendered_linear(coord: vec2<i32>, pixel_xy: vec2<f32>, uv: vec2<f32>
             rgb *= mat_tint;
         }
 
+        // Optional DNG FixVignetteRadial compensation to flatten the taking lens's native corner
+        // falloff BEFORE applying the emulated lens's ray-traced vignetting.
+        if (u.compensate_taking_lens != 0u) {
+            let vk = u.native_vignette_k;
+            if (abs(vk.x) > 1e-4 || abs(vk.y) > 1e-4 || abs(vk.z) > 1e-4 || abs(vk.w) > 1e-4) {
+                let r2 = field_h * field_h;
+                let r4 = r2 * r2;
+                let r6 = r4 * r2;
+                let r8 = r4 * r4;
+                let comp_gain = clamp(1.0 + vk.x * r2 + vk.y * r4 + vk.z * r6 + vk.w * r8, 0.5, 3.0);
+                rgb *= comp_gain;
+            }
+        }
+
         // Apply ray-traced optical & mechanical vignetting.
         rgb *= vig_factor;
 
         // Subtle midtone micro-contrast signature pivoted around 0.18 middle gray.
-        if (abs(u.micro_contrast_power - 1.0) > 1e-4) {
+        // Skipped in `linear_passthrough` mode so Linear DNG exports remain 100% linear-light optical output.
+        if (u.linear_passthrough == 0u && abs(u.micro_contrast_power - 1.0) > 1e-4) {
             let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
             if (luma > 1e-6) {
                 let curved = 0.18 * pow(luma / 0.18, u.micro_contrast_power);

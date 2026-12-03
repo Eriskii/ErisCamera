@@ -4,7 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use eriscamera_depth::{DepthModelVariant, DepthResolution, DistanceMapping};
-use eriscamera_image::ColorSpace;
+use eriscamera_film::FilmProcessSettings;
+use eriscamera_image::{ColorSpace, RawDecodeMode};
 use eriscamera_render::OpticalCharacterParams;
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +64,24 @@ pub struct AppConfig {
     /// and Schott optical glasses). When `false`, every medium behaves as an ideal lossless dielectric.
     #[serde(default = "default_realistic_materials")]
     pub realistic_materials: bool,
+    /// RAW/DNG decode strategy (`LinearPassThrough` unclipped linear sensor demosaic vs `AppleCalibrated`).
+    #[serde(default)]
+    pub raw_decode_mode: RawDecodeMode,
+    /// Subtracts the taking camera's native optical blur (from EXIF `FNumber` + crop factor) in quadrature.
+    #[serde(default = "default_realistic_materials")]
+    pub subtract_native_blur: bool,
+    /// Compensates native taking-lens vignetting & radial distortion from DNG `OpcodeList`.
+    #[serde(default = "default_realistic_materials")]
+    pub compensate_taking_lens: bool,
+    /// Preserves original EXIF + GPS metadata on exported files (`JPEG`, `HEIC`, `PNG`, `TIFF`, `DNG`).
+    #[serde(default = "default_realistic_materials")]
+    pub preserve_exif_on_export: bool,
+    /// Optional default film stock id (`None` = digital sensor, no film emulation).
+    #[serde(default)]
+    pub default_film_id: Option<String>,
+    /// Default physical film processing & format parameters.
+    #[serde(default)]
+    pub film_settings: FilmProcessSettings,
 }
 
 impl Default for AppConfig {
@@ -81,6 +100,12 @@ impl Default for AppConfig {
             advanced_mode: false,
             show_lens_banner: false,
             realistic_materials: true,
+            raw_decode_mode: RawDecodeMode::LinearPassThrough,
+            subtract_native_blur: true,
+            compensate_taking_lens: true,
+            preserve_exif_on_export: true,
+            default_film_id: None,
+            film_settings: FilmProcessSettings::default(),
         }
     }
 }
@@ -171,6 +196,11 @@ pub fn psf_cache_dir() -> PathBuf {
 /// Returns the on-disk directory storing user-saved and imported `.erislens` prescriptions.
 pub fn custom_lenses_dir() -> PathBuf {
     app_support_dir().join("lenses")
+}
+
+/// Returns the on-disk directory storing user-saved and imported `.erisfilm` stock presets.
+pub fn custom_films_dir() -> PathBuf {
+    app_support_dir().join("films")
 }
 
 fn home_dir() -> PathBuf {

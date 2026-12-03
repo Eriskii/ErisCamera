@@ -1670,3 +1670,196 @@ fn thoriated_and_new_real_lenses_render_on_metal() {
         assert_finite_output(&out, w, h);
     }
 }
+
+#[test]
+fn raw_linear_passthrough_native_blur_subtraction_and_taking_lens_compensation() {
+    let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
+    let (w, h) = (320u32, 240u32);
+
+    // Build a calibration scene with:
+    // - An in-focus HDR specular block (> 6.0 linear) on the left at 1.25 m
+    // - A crisp high-frequency 3 px checkerboard background at 8.0 m across the right half
+    let mut img = LinearRgbImage::zeros(w, h, ColorSpace::LinearSrgb);
+    let mut depth_m = vec![8.0_f32; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let mut rgb = if ((x / 3) + (y / 3)).is_multiple_of(2) { [0.80, 0.80, 0.80] } else { [0.10, 0.10, 0.10] };
+            if (32..96).contains(&x) && (80..160).contains(&y) {
+                depth_m[(y * w + x) as usize] = 1.25;
+                rgb = [6.5, 4.2, 2.0];
+            }
+            img.set(x, y, rgb);
+        }
+    }
+    let depth = DepthMap::from_meters(w, h, depth_m, 444.0, FocalSource::Exif, "RawExifTest", 0.0);
+    let planar = zeiss_planar_50();
+    let atlas = generate_psf_atlas(&planar, 1.4, 1.25, &fast_atlas_config());
+
+    renderer.upload_photo(707, &img, &depth).expect("upload test photo");
+    renderer.upload_psf_atlas(&atlas).expect("upload planar atlas");
+
+    // 1. Optical-only linear pass-through preserves HDR specular peak > 5.0 unclipped in `linear`!
+    let mut p_lin = RenderParams::for_lens(&planar, 1.25, 1.4, 50.0);
+    p_lin.output_color_space = ColorSpace::LinearSrgb;
+    p_lin.linear_passthrough = true;
+    p_lin.character.vignetting_strength = 0.0;
+    p_lin.character.distortion_strength = 0.0;
+    p_lin.character.veiling_glare_strength = 0.0;
+    p_lin.character.grain_strength = 0.5; // Must NOT affect linear output!
+    let out_lin = renderer.render_readback(&p_lin).expect("render linear passthrough");
+    assert_finite_output(&out_lin, w, h);
+    let hdr_px = out_lin.linear.get(64, 120);
+    assert!(hdr_px[0] > 5.5, "linear_passthrough clipped HDR specular peak: {hdr_px:?}");
+
+    // 2. Native aperture blur subtraction: on a full-frame 50mm f/1.4 source photo, stopping down
+    //    the emulated lens to f/2.8 with `subtract_native_blur = true` adds ZERO extra background
+    //    blur (background stays much sharper than `subtract_native_blur = false`)!
+    let mut p_no_sub = p_lin.clone();
+    p_no_sub.f_stop = 2.8;
+    p_no_sub.source_f_number = 1.4;
+    p_no_sub.source_crop_factor = 1.0;
+    p_no_sub.subtract_native_blur = false;
+    let out_no_sub = renderer.render_readback(&p_no_sub).expect("render without native blur sub");
+
+    let mut p_sub = p_no_sub.clone();
+    p_sub.subtract_native_blur = true;
+    let out_sub = renderer.render_readback(&p_sub).expect("render with native blur sub");
+
+    let bg_no_sub = region_sharpness(&out_no_sub.linear, 0.55, 0.15, 0.92, 0.85);
+    let bg_sub = region_sharpness(&out_sub.linear, 0.55, 0.15, 0.92, 0.85);
+    eprintln!(
+        "Native blur subtraction (FF 50mm f/1.4 -> emu f/2.8): bg sharp sub={bg_sub:.4} vs no_sub={bg_no_sub:.4}"
+    );
+    assert!(
+        bg_sub > bg_no_sub * 1.8,
+        "native blur subtraction should avoid double-blurring FF f/1.4 @ f/2.8: sub={bg_sub:.4} vs no_sub={bg_no_sub:.4}"
+    );
+
+    // 3. DNG FixVignetteRadial taking-lens compensation lifts dark corners when enabled!
+    let mut p_vig_off = p_lin.clone();
+    p_vig_off.native_vignette_k = [0.40, 0.20, 0.0, 0.0];
+    p_vig_off.compensate_taking_lens = false;
+    let out_vig_off = renderer.render_readback(&p_vig_off).expect("render vignette comp off");
+
+    let mut p_vig_on = p_vig_off.clone();
+    p_vig_on.compensate_taking_lens = true;
+    let out_vig_on = renderer.render_readback(&p_vig_on).expect("render vignette comp on");
+
+    let corner_off = out_vig_off.linear.get(w - 6, h - 6);
+    let corner_on = out_vig_on.linear.get(w - 6, h - 6);
+    assert!(
+        corner_on[0] > corner_off[0] * 1.35,
+        "taking-lens vignette compensation should lift corner brightness: on={corner_on:?} vs off={corner_off:?}"
+    );
+}
+
+#[test]
+fn gpu_film_emulsion_cinestill_halation_trix_bw_and_linear_passthrough_skip() {
+    use eriscamera_film::{FilmGpuPackage, FilmProcessSettings, find_film};
+
+    let mut renderer = OpticalRenderer::new_headless().expect("create headless wgpu renderer");
+    let (w, h) = (360u32, 240u32);
+
+    // Night scene: dark [0.02, 0.02, 0.02] backdrop with a bright white HDR streetlight [8.0, 8.0, 8.0]
+    // at center (180, 120, radius 8 px) plus a vivid chromatic color patch on the left.
+    let mut img = LinearRgbImage::zeros(w, h, ColorSpace::LinearSrgb);
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 - 180.0;
+            let dy = y as f32 - 120.0;
+            let r2 = dx * dx + dy * dy;
+            let rgb = if r2 <= 64.0 {
+                [8.0, 8.0, 8.0]
+            } else if x < 80 && (80..160).contains(&y) {
+                [0.65, 0.14, 0.08]
+            } else {
+                [0.02, 0.02, 0.02]
+            };
+            img.set(x, y, rgb);
+        }
+    }
+    let depth = DepthMap::from_meters(w, h, vec![2.0_f32; (w * h) as usize], 500.0, FocalSource::Exif, "FilmTest", 0.0);
+    let planar = zeiss_planar_50();
+    let atlas = generate_psf_atlas(&planar, 2.8, 2.0, &fast_atlas_config());
+
+    renderer.upload_photo(808, &img, &depth).expect("upload film test photo");
+    renderer.upload_psf_atlas(&atlas).expect("upload planar atlas");
+
+    let mut base_params = RenderParams::for_lens(&planar, 2.0, 2.8, 50.0);
+    base_params.bypass_lens = true; // Isolate pure Pass 5 film emulsion physics!
+    base_params.output_color_space = ColorSpace::LinearSrgb;
+    base_params.film_enabled = true;
+
+    // Helper: average RGB in an annular halo ~10..15 px from the bright light center (just outside the 8px lamp!).
+    let halo_mean_rgb = |im: &LinearRgbImage| -> [f64; 3] {
+        let mut s = [0.0_f64; 3];
+        let mut n = 0usize;
+        for y in 104..=136 {
+            for x in 164..=196 {
+                let r = ((x as f32 - 180.0).hypot(y as f32 - 120.0)) as f64;
+                if (9.5..=14.0).contains(&r) {
+                    let p = im.get(x, y);
+                    s[0] += f64::from(p[0]);
+                    s[1] += f64::from(p[1]);
+                    s[2] += f64::from(p[2]);
+                    n += 1;
+                }
+            }
+        }
+        let inv = 1.0 / n.max(1) as f64;
+        [s[0] * inv, s[1] * inv, s[2] * inv]
+    };
+
+    // 1. CineStill 800T (stripped remjet) vs Kodak Vision3 500T (intact remjet).
+    let cs_stock = find_film("cinestill-800t").unwrap();
+    let v3_stock = find_film("kodak-vision3-500t").unwrap();
+    let no_grain = FilmProcessSettings { grain_strength: 0.0, ..FilmProcessSettings::default() };
+
+    let pkg_cs = FilmGpuPackage::build(&cs_stock, &no_grain);
+    let pkg_v3 = FilmGpuPackage::build(&v3_stock, &no_grain);
+    let pkg_v3_strip = FilmGpuPackage::build(&v3_stock, &FilmProcessSettings { strip_remjet: true, ..no_grain });
+
+    renderer.upload_film_package(Some(&pkg_cs));
+    let out_cs = renderer.render_readback(&base_params).expect("render CineStill 800T");
+    assert_finite_output(&out_cs, w, h);
+
+    renderer.upload_film_package(Some(&pkg_v3));
+    let out_v3 = renderer.render_readback(&base_params).expect("render Vision3 500T");
+    assert_finite_output(&out_v3, w, h);
+
+    renderer.upload_film_package(Some(&pkg_v3_strip));
+    let out_v3_strip = renderer.render_readback(&base_params).expect("render Vision3 500T stripped");
+    assert_finite_output(&out_v3_strip, w, h);
+
+    let halo_cs = halo_mean_rgb(&out_cs.linear);
+    let halo_v3 = halo_mean_rgb(&out_v3.linear);
+    let halo_v3_strip = halo_mean_rgb(&out_v3_strip.linear);
+    eprintln!("GPU Halation halo RGB: CineStill={halo_cs:?} | V3_strip={halo_v3_strip:?} | V3_remjet={halo_v3:?}");
+
+    // CineStill 800T and stripped Vision3 must exhibit a strong red-orange halation halo (R >> B, R >> Remjet)!
+    assert!(
+        halo_cs[0] > halo_v3[0] * 3.0 && halo_cs[0] > halo_cs[2] * 3.0,
+        "CineStill 800T failed to produce red halation halo: cs={halo_cs:?} vs v3={halo_v3:?}"
+    );
+    assert!(
+        halo_v3_strip[0] > halo_v3[0] * 3.0 && halo_v3_strip[0] > halo_v3_strip[2] * 3.0,
+        "Stripped Vision3 500T failed to produce red halation halo: strip={halo_v3_strip:?} vs remjet={halo_v3:?}"
+    );
+
+    // 2. Kodak Tri-X 400 B&W produces strictly neutral monochrome output (R == G == B) even on vivid red!
+    let trix_stock = find_film("kodak-trix-400").unwrap();
+    let pkg_trix = FilmGpuPackage::build(&trix_stock, &FilmProcessSettings::default());
+    renderer.upload_film_package(Some(&pkg_trix));
+    let out_trix = renderer.render_readback(&base_params).expect("render Tri-X 400");
+    assert_finite_output(&out_trix, w, h);
+    let bw_px = out_trix.linear.get(40, 120);
+    let bw_spread = (bw_px[0] - bw_px[1]).abs().max((bw_px[1] - bw_px[2]).abs());
+    assert!(bw_spread < 1e-4, "Tri-X 400 B&W not strictly monochrome on red patch: {bw_px:?}");
+
+    // 3. Linear DNG pass-through mode (`linear_passthrough = true`) skips film curve & preserves HDR peak > 6.0!
+    let mut p_raw = base_params.clone();
+    p_raw.linear_passthrough = true;
+    let out_raw = renderer.render_readback(&p_raw).expect("render linear passthrough with film enabled");
+    let raw_peak = out_raw.linear.get(180, 120);
+    assert!(raw_peak[0] > 6.0, "linear_passthrough should skip film compression and preserve HDR peak: {raw_peak:?}");
+}

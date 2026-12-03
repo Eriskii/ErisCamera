@@ -20,7 +20,7 @@ struct CocPrepUniforms {
     focus_count: u32,
     field_curvature: f32,
     material_blur_mm: f32,
-    _pad2: f32,
+    native_coc_mm_per_diopter: f32,
     focus_planes: array<vec4<f32>, 4>,
 };
 
@@ -118,6 +118,7 @@ fn coc_prep_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fcount = clamp(u.focus_count, 1u, 16u);
     let curvature_shift = u.field_curvature * 0.45 * field_h * field_h;
     var best_defocus: f32 = 1e9;
+    var best_raw_defocus: f32 = 0.0;
     var best_abs: f32 = 1e9;
     for (var i = 0u; i < fcount; i = i + 1u) {
         let fm = focus_plane_at(i);
@@ -127,6 +128,7 @@ fn coc_prep_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (abs_d < best_abs) {
             best_abs = abs_d;
             best_defocus = d_i;
+            best_raw_defocus = (1.0 / clamp(fm, 0.05, 500.0)) - (1.0 / raw_depth);
         }
     }
     var defocus_d = best_defocus;
@@ -150,6 +152,12 @@ fn coc_prep_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let r_total_mm = sample_half_extent_mm(field_h, defocus_d) * u.f_stop_ratio;
         let r_scaled_mm = min(r_total_mm * defocus_ramp, r_axis_defocus * 1.65);
         var r_defocus_mm = max(r_scaled_mm, r_axis_defocus * 0.45);
+        // Quadrature subtraction of the taking camera's native optical blur from EXIF (FNumber +
+        // sensor crop factor) so shallow-DOF DSLR/mirrorless photos never double-blur.
+        if (u.native_coc_mm_per_diopter > 1e-5) {
+            let r_native_mm = u.native_coc_mm_per_diopter * abs(best_raw_defocus);
+            r_defocus_mm = sqrt(max(r_defocus_mm * r_defocus_mm - r_native_mm * r_native_mm, 0.0));
+        }
         if (u.material_blur_mm > 1e-4) {
             r_defocus_mm = sqrt(r_defocus_mm * r_defocus_mm + u.material_blur_mm * u.material_blur_mm);
             if (abs(defocus_d) < 0.02) {

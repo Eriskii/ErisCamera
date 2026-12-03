@@ -129,8 +129,24 @@ pub fn render_lens_banner_rgba8(
     img_width: u32,
     img_height: u32,
 ) -> (u32, Vec<u8>) {
+    render_lens_and_film_banner_rgba8(lens, None, f_stop, focus_distance_m, img_width, img_height)
+}
+
+/// Renders a complete top black lens + optional film stock banner at
+/// `img_width × recommended_banner_height(img_width, img_height)`.
+pub fn render_lens_and_film_banner_rgba8(
+    lens: Option<&LensPrescription>,
+    film_note: Option<&str>,
+    f_stop: f32,
+    focus_distance_m: f32,
+    img_width: u32,
+    img_height: u32,
+) -> (u32, Vec<u8>) {
     let banner_h = recommended_banner_height(img_width, img_height);
-    let spec = BannerSpec::from_lens(lens, f_stop, focus_distance_m);
+    let mut spec = BannerSpec::from_lens(lens, f_stop, focus_distance_m);
+    if let Some(film) = film_note.filter(|s| !s.trim().is_empty()) {
+        spec.subtitle = format!("{} · {film}", spec.subtitle);
+    }
     let ((w_2d, h_2d), (w_3d, h_3d)) = banner_diagram_sizes(img_width, banner_h);
 
     let (slice_2d, iso_3d) = if let Some(l) = lens {

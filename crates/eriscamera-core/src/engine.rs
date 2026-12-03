@@ -7,19 +7,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use eriscamera_depth::{
     DepthEstimator, DepthMap, DepthModelVariant, DepthRequest, DepthResolution, ModelComponent, ModelRegistry,
-    SyntheticDepthEstimator,
+    SyntheticDepthEstimator, depth_map_from_embedded,
+};
+use eriscamera_film::{
+    DEFAULT_LUT_SIZE, FilmError, FilmGpuPackage, FilmStock, LIVE_LUT_SIZE, builtin_films,
+    compute_package_hash_with_lut_size, exotic_films, load_erisfilm, save_erisfilm,
 };
 use eriscamera_image::{
-    ColorSpace, DecodeOptions, ExportFormat, LinearRgbImage, PhotoMetadata, ToneMapCurve, export_image,
-    export_rgba8_display, load_photo,
+    ColorSpace, DecodeOptions, EmbeddedDepthData, ExportFormat, LinearRgbImage, PhotoMetadata, ToneMapCurve,
+    export_image_with_metadata, export_rgba8_display_with_metadata, load_photo,
 };
 use eriscamera_optics::{
     LensPrescription, LensPsfAtlas, OpticsError, PsfAtlasConfig, SpectralTarget, builtin_lenses, exotic_lenses,
 };
 use eriscamera_render::{BokehQuality, OpticalRenderer, RenderTiming, RenderedOutput, ViewMode};
 
-use crate::banner::{prepend_banner_linear, prepend_banner_rgba8, render_lens_banner_rgba8};
-use crate::config::{AppConfig, custom_lenses_dir};
+use crate::banner::{prepend_banner_linear, prepend_banner_rgba8, render_lens_and_film_banner_rgba8};
+use crate::config::{AppConfig, custom_films_dir, custom_lenses_dir};
 use crate::error::CoreError;
 use crate::psf_cache::PsfAtlasCache;
 use crate::session::{DepthEngineChoice, PhotoSession};
@@ -29,6 +33,7 @@ struct CachedBannerKey {
     lens_id: Option<String>,
     lens_title: String,
     lens_hash: u64,
+    film_note: Option<String>,
     f_stop_centis: i32,
     focus_centis: i32,
     width: u32,
@@ -52,7 +57,12 @@ pub struct ErisCameraEngine {
     exotic_lenses: Vec<LensPrescription>,
     custom_lenses: Vec<LensPrescription>,
     custom_lenses_dir: PathBuf,
+    films: Vec<FilmStock>,
+    exotic_films: Vec<FilmStock>,
+    custom_films: Vec<FilmStock>,
+    custom_films_dir: PathBuf,
     cached_banner: Option<(CachedBannerKey, u32, Vec<u8>)>,
+    cached_film_pkg: Option<(u64, Arc<FilmGpuPackage>)>,
 }
 
 impl Default for ErisCameraEngine {
@@ -63,10 +73,12 @@ impl Default for ErisCameraEngine {
 
 impl ErisCameraEngine {
     /// Creates an engine with the provided configuration and default platform paths, loading any
-    /// user-saved `.erislens` files from [`custom_lenses_dir`].
+    /// user-saved `.erislens` & `.erisfilm` files from disk.
     pub fn new(config: AppConfig) -> Self {
         let lenses_dir = custom_lenses_dir();
         let custom_lenses = load_custom_lenses_from_dir(&lenses_dir);
+        let films_dir = custom_films_dir();
+        let custom_films = load_custom_films_from_dir(&films_dir);
         Self {
             config,
             registry: ModelRegistry::default(),
@@ -75,7 +87,12 @@ impl ErisCameraEngine {
             exotic_lenses: exotic_lenses(),
             custom_lenses,
             custom_lenses_dir: lenses_dir,
+            films: builtin_films(),
+            exotic_films: exotic_films(),
+            custom_films,
+            custom_films_dir: films_dir,
             cached_banner: None,
+            cached_film_pkg: None,
         }
     }
 
@@ -84,6 +101,9 @@ impl ErisCameraEngine {
         let lenses_dir =
             psf_cache.disk_dir().and_then(Path::parent).map(|p| p.join("lenses")).unwrap_or_else(custom_lenses_dir);
         let custom_lenses = load_custom_lenses_from_dir(&lenses_dir);
+        let films_dir =
+            psf_cache.disk_dir().and_then(Path::parent).map(|p| p.join("films")).unwrap_or_else(custom_films_dir);
+        let custom_films = load_custom_films_from_dir(&films_dir);
         Self {
             config,
             registry,
@@ -92,7 +112,12 @@ impl ErisCameraEngine {
             exotic_lenses: exotic_lenses(),
             custom_lenses,
             custom_lenses_dir: lenses_dir,
+            films: builtin_films(),
+            exotic_films: exotic_films(),
+            custom_films,
+            custom_films_dir: films_dir,
             cached_banner: None,
+            cached_film_pkg: None,
         }
     }
 
@@ -228,6 +253,117 @@ impl ErisCameraEngine {
         Ok(removed)
     }
 
+    /// Returns the built-in photographic film stock catalog (16 calibrated emulsions).
+    pub fn films(&self) -> &[FilmStock] {
+        &self.films
+    }
+
+    /// Returns the built-in experimental / historical Film Lab presets (8 wild emulsions).
+    pub fn exotic_films(&self) -> &[FilmStock] {
+        &self.exotic_films
+    }
+
+    /// Returns user-saved and imported custom `.erisfilm` stock presets.
+    pub fn custom_films(&self) -> &[FilmStock] {
+        &self.custom_films
+    }
+
+    /// Returns all available film stocks in display order: classic + exotic + custom.
+    pub fn all_films(&self) -> Vec<FilmStock> {
+        let mut all = Vec::with_capacity(self.films.len() + self.exotic_films.len() + self.custom_films.len());
+        all.extend(self.films.iter().cloned());
+        all.extend(self.exotic_films.iter().cloned());
+        all.extend(self.custom_films.iter().cloned());
+        all
+    }
+
+    /// Finds any film stock by id, searching custom films first, then classic, then exotic presets.
+    pub fn find_any_film(&self, id: &str) -> Option<FilmStock> {
+        self.custom_films
+            .iter()
+            .find(|f| f.id == id)
+            .or_else(|| self.films.iter().find(|f| f.id == id))
+            .or_else(|| self.exotic_films.iter().find(|f| f.id == id))
+            .cloned()
+            .or_else(|| eriscamera_film::find_film(id))
+    }
+
+    /// Selects any film stock by id (custom, classic, exotic, or `None` for Digital) on `session`.
+    pub fn select_film_for_session(&self, session: &mut PhotoSession, film_id: Option<&str>) -> bool {
+        match film_id {
+            None => session.select_film(None),
+            Some(id) => {
+                if let Some(custom) = self.custom_films.iter().find(|f| f.id == id) {
+                    session.select_film_stock(custom.clone());
+                    true
+                } else {
+                    session.select_film(Some(id))
+                }
+            }
+        }
+    }
+
+    /// Saves a custom or edited film stock as `.erisfilm` JSON inside `custom_films_dir` and updates
+    /// the in-memory custom film library.
+    pub fn save_custom_film(&mut self, stock: FilmStock) -> Result<PathBuf, CoreError> {
+        if stock.id.trim().is_empty() {
+            return Err(CoreError::Film(FilmError::InvalidConfig("film stock id must not be empty".to_string())));
+        }
+        fs::create_dir_all(&self.custom_films_dir)?;
+        let filename = format!("{}.erisfilm", sanitize_lens_filename(&stock.id));
+        let path = self.custom_films_dir.join(filename);
+        save_erisfilm(&stock, &path)?;
+        if let Some(existing) = self.custom_films.iter_mut().find(|f| f.id == stock.id) {
+            *existing = stock;
+        } else {
+            self.custom_films.push(stock);
+        }
+        Ok(path)
+    }
+
+    /// Imports an `.erisfilm` JSON file, persists it in the user's film library, and returns it.
+    pub fn import_film_file(&mut self, path: &Path) -> Result<FilmStock, CoreError> {
+        let stock = load_erisfilm(path)?;
+        self.save_custom_film(stock.clone())?;
+        Ok(stock)
+    }
+
+    /// Exports `stock` as a versioned `.erisfilm` JSON file to `path`.
+    pub fn export_film_file(&self, stock: &FilmStock, path: &Path) -> Result<(), CoreError> {
+        save_erisfilm(stock, path)?;
+        Ok(())
+    }
+
+    /// Returns (or builds & caches) the GPU film package for `session`'s active film stock and
+    /// processing settings, or `None` when film emulation is disabled.
+    pub fn film_package_for_session(&mut self, session: &PhotoSession) -> Option<Arc<FilmGpuPackage>> {
+        self.film_package_for_session_live(session, false)
+    }
+
+    /// Returns a GPU film package for `session`, using the fast `17^3` live-drag LUT (~2 ms) when
+    /// `fast_live == true` or full `33^3` quality otherwise.
+    pub fn film_package_for_session_live(
+        &mut self,
+        session: &PhotoSession,
+        fast_live: bool,
+    ) -> Option<Arc<FilmGpuPackage>> {
+        let stock = session.active_film()?;
+        let lut_size = if fast_live { LIVE_LUT_SIZE } else { DEFAULT_LUT_SIZE };
+        let hash = compute_package_hash_with_lut_size(&stock, &session.film_settings, lut_size);
+        if let Some((cached_hash, pkg)) = &self.cached_film_pkg
+            && *cached_hash == hash
+        {
+            return Some(Arc::clone(pkg));
+        }
+        let pkg = Arc::new(if fast_live {
+            FilmGpuPackage::build_live(&stock, &session.film_settings)
+        } else {
+            FilmGpuPackage::build(&stock, &session.film_settings)
+        });
+        self.cached_film_pkg = Some((hash, Arc::clone(&pkg)));
+        Some(pkg)
+    }
+
     /// Loads a photo from disk, estimates metric depth, and returns a ready `PhotoSession`.
     pub fn load_photo_session(
         &mut self,
@@ -238,12 +374,14 @@ impl ErisCameraEngine {
             target_color_space: self.config.output_color_space,
             sdr_highlight_expansion: self.config.sdr_highlight_expansion,
             exposure_bias_ev: 0.0,
+            raw_decode_mode: self.config.raw_decode_mode,
         };
         let photo = load_photo(path, &decode_opts)?;
-        let (depth, using_fallback) = estimate_depth_for_image(
+        let (depth, using_fallback) = estimate_depth_for_image_with_embedded(
             &self.registry,
             &photo.image,
             &photo.metadata,
+            photo.embedded_depth.as_ref(),
             depth_choice,
             self.config.depth_model,
             self.config.depth_resolution,
@@ -264,19 +402,26 @@ impl ErisCameraEngine {
         {
             session.select_lens_prescription(custom.clone());
         }
+        if let Some(default_film) = self.config.default_film_id.as_deref()
+            && let Some(custom) = self.custom_films.iter().find(|f| f.id == default_film)
+        {
+            session.select_film_stock(custom.clone());
+        }
         Ok(session)
     }
 
-    /// Recomputes the depth map for an existing session (e.g. after downloading Depth Pro 2).
+    /// Recomputes the depth map for an existing session (e.g. after downloading Depth Pro 2
+    /// or switching to embedded LiDAR/Portrait depth).
     pub fn recompute_depth(
         &mut self,
         session: &mut PhotoSession,
         depth_choice: DepthEngineChoice,
     ) -> Result<(), CoreError> {
-        let (depth, using_fallback) = estimate_depth_for_image(
+        let (depth, using_fallback) = estimate_depth_for_image_with_embedded(
             &self.registry,
             &session.full_photo.image,
             &session.full_photo.metadata,
+            session.full_photo.embedded_depth.as_ref(),
             depth_choice,
             self.config.depth_model,
             self.config.depth_resolution,
@@ -338,6 +483,8 @@ impl ErisCameraEngine {
         if let Some(atlas) = self.atlas_for_session_live(session, fast_live) {
             renderer.upload_psf_atlas(&atlas)?;
         }
+        let film_pkg = self.film_package_for_session_live(session, fast_live);
+        renderer.upload_film_package(film_pkg.as_deref());
         self.sync_renderer_banner(renderer, session, session.preview_image.width, session.preview_image.height)?;
         let params = session.build_render_params(BokehQuality::Interactive);
         Ok(renderer.render_to_texture(&params)?)
@@ -358,10 +505,12 @@ impl ErisCameraEngine {
         }
 
         let active_lens = session.active_lens();
+        let film_note = session.film_summary_label();
         let key = CachedBannerKey {
             lens_id: active_lens.as_ref().map(|l| l.id.clone()),
             lens_title: active_lens.as_ref().map_or_else(|| "Bypass".to_string(), |l| l.full_name.clone()),
             lens_hash: active_lens.as_ref().map_or(0, |l| l.geometry_hash()),
+            film_note: film_note.clone(),
             f_stop_centis: (session.f_stop * 100.0).round() as i32,
             focus_centis: (session.focus_distance_m * 100.0).round() as i32,
             width,
@@ -370,8 +519,14 @@ impl ErisCameraEngine {
 
         let cache_hit = self.cached_banner.as_ref().is_some_and(|(k, _, _)| *k == key);
         if !cache_hit {
-            let (banner_h, rgba) =
-                render_lens_banner_rgba8(active_lens.as_ref(), session.f_stop, session.focus_distance_m, width, height);
+            let (banner_h, rgba) = render_lens_and_film_banner_rgba8(
+                active_lens.as_ref(),
+                film_note.as_deref(),
+                session.f_stop,
+                session.focus_distance_m,
+                width,
+                height,
+            );
             self.cached_banner = Some((key, banner_h, rgba));
         }
 
@@ -394,7 +549,29 @@ impl ErisCameraEngine {
         Ok(renderer.render_readback(&params)?)
     }
 
-    /// Renders the session at full native resolution and exports to disk (JPEG, HEIC, PNG 8/16, TIFF 16).
+    /// Renders the session on GPU in optical-only unclipped linear pass-through mode
+    /// (`linear_passthrough = true`), skipping display tone mapping, SDR grain, and film LUT,
+    /// ready for Linear DNG or 32-bit float HDR TIFF export.
+    pub fn render_session_linear_passthrough_readback(
+        &mut self,
+        renderer: &mut OpticalRenderer,
+        session: &PhotoSession,
+        full_res: bool,
+    ) -> Result<RenderedOutput, CoreError> {
+        let quality = if full_res { BokehQuality::Export } else { BokehQuality::Interactive };
+        self.prepare_renderer_for_session(renderer, session, full_res)?;
+        let mut params = session.build_render_params(quality);
+        params.linear_passthrough = true;
+        Ok(renderer.render_readback(&params)?)
+    }
+
+    /// Renders the session at full native resolution and exports to disk (`Linear DNG 16/32f`,
+    /// `TIFF 32f`, `TIFF 16`, `PNG 8/16`, `JPEG`, `HEIC`) with full EXIF/GPS passthrough.
+    ///
+    /// Linear RAW formats (`Dng16`, `DngFloat32`, `Tiff32Float`) automatically execute an
+    /// optical-only unclipped scene-referred linear GPU pass (`linear_passthrough = true`),
+    /// skipping display tone mapping, gamma, and SDR grain so downstream RAW editors receive
+    /// full unclipped sensor headroom.
     pub fn export_session(
         &mut self,
         renderer: &mut OpticalRenderer,
@@ -402,11 +579,32 @@ impl ErisCameraEngine {
         output_path: &Path,
         format: ExportFormat,
     ) -> Result<RenderTiming, CoreError> {
+        let export_meta = session.export_metadata();
+
+        if format.is_linear_raw() {
+            self.prepare_renderer_for_session(renderer, session, true)?;
+            let mut params = session.build_render_params(BokehQuality::Export);
+            params.linear_passthrough = true;
+            let rendered = renderer.render_readback(&params)?;
+            export_image_with_metadata(
+                output_path,
+                &rendered.linear,
+                format,
+                ToneMapCurve::None,
+                0.0,
+                session.output_color_space,
+                Some(&export_meta),
+            )?;
+            return Ok(rendered.timing);
+        }
+
         let rendered = self.render_session_readback(renderer, session, true)?;
         let banner = if session.show_lens_banner {
             let active_lens = session.active_lens();
-            Some(render_lens_banner_rgba8(
+            let film_note = session.film_summary_label();
+            Some(render_lens_and_film_banner_rgba8(
                 active_lens.as_ref(),
+                film_note.as_deref(),
                 session.f_stop,
                 session.focus_distance_m,
                 rendered.linear.width,
@@ -426,22 +624,24 @@ impl ErisCameraEngine {
                         rendered.linear.width,
                         rendered.linear.height,
                     );
-                    export_rgba8_display(
+                    export_rgba8_display_with_metadata(
                         output_path,
                         rendered.linear.width,
                         rendered.linear.height + banner_h,
                         &combined,
                         format,
                         session.output_color_space,
+                        Some(&export_meta),
                     )?;
                 } else {
-                    export_rgba8_display(
+                    export_rgba8_display_with_metadata(
                         output_path,
                         rendered.linear.width,
                         rendered.linear.height,
                         &rendered.srgb_rgba8,
                         format,
                         session.output_color_space,
+                        Some(&export_meta),
                     )?;
                 }
             }
@@ -449,15 +649,35 @@ impl ErisCameraEngine {
                 let (curve, rolloff) = match session.view_mode {
                     ViewMode::DepthHeatmap => (ToneMapCurve::None, 0.0),
                     ViewMode::Bypass => (ToneMapCurve::Natural, 1.0),
+                    _ if session.active_film().is_some() => (ToneMapCurve::Natural, 1.0),
                     _ if session.active_lens().is_none() => (ToneMapCurve::Natural, 1.0),
                     _ => (session.character.tonemap_curve, session.character.highlight_rolloff),
                 };
                 if let Some((banner_h, banner_rgba)) = banner {
                     let combined = prepend_banner_linear(&banner_rgba, banner_h, &rendered.linear);
-                    export_image(output_path, &combined, format, curve, rolloff, session.output_color_space)?;
+                    export_image_with_metadata(
+                        output_path,
+                        &combined,
+                        format,
+                        curve,
+                        rolloff,
+                        session.output_color_space,
+                        Some(&export_meta),
+                    )?;
                 } else {
-                    export_image(output_path, &rendered.linear, format, curve, rolloff, session.output_color_space)?;
+                    export_image_with_metadata(
+                        output_path,
+                        &rendered.linear,
+                        format,
+                        curve,
+                        rolloff,
+                        session.output_color_space,
+                        Some(&export_meta),
+                    )?;
                 }
+            }
+            ExportFormat::Tiff32Float | ExportFormat::Dng16 | ExportFormat::DngFloat32 => {
+                unreachable!("handled by is_linear_raw branch")
             }
         }
         Ok(rendered.timing)
@@ -479,6 +699,8 @@ impl ErisCameraEngine {
         if let Some(atlas) = self.atlas_for_session(session, full_res) {
             renderer.upload_psf_atlas(&atlas)?;
         }
+        let film_pkg = self.film_package_for_session(session);
+        renderer.upload_film_package(film_pkg.as_deref());
         Ok(())
     }
 }
@@ -563,6 +785,39 @@ fn load_custom_lenses_from_dir(dir: &Path) -> Vec<LensPrescription> {
     lenses
 }
 
+fn is_film_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("erisfilm") || ext.eq_ignore_ascii_case("json"))
+}
+
+fn load_custom_films_from_dir(dir: &Path) -> Vec<FilmStock> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| is_film_file(p)).collect();
+    paths.sort();
+
+    let mut films: Vec<FilmStock> = Vec::new();
+    for path in paths {
+        match load_erisfilm(&path) {
+            Ok(stock) => {
+                if let Some(existing) = films.iter_mut().find(|f| f.id == stock.id) {
+                    *existing = stock;
+                } else {
+                    films.push(stock);
+                }
+            }
+            Err(err) => {
+                eprintln!("ErisCamera: skipping invalid custom film at {}: {err}", path.display());
+            }
+        }
+    }
+    films
+}
+
 /// Runs depth estimation cleanly on any thread (usable from async GUI workers without holding a
 /// mutable borrow on `ErisCameraEngine`).
 ///
@@ -575,16 +830,44 @@ pub fn estimate_depth_for_image(
     preferred_variant: DepthModelVariant,
     resolution: DepthResolution,
 ) -> Result<(DepthMap, bool), CoreError> {
-    let request = DepthRequest {
-        f_px_hint: metadata.focal_length_px(image.width, image.height),
-        resolution,
-        guided_upsample: true,
-    };
+    estimate_depth_for_image_with_embedded(registry, image, metadata, None, choice, preferred_variant, resolution)
+}
+
+/// Runs depth estimation cleanly on any thread, additionally supporting container-embedded
+/// auxiliary LiDAR / Portrait depth maps (`EmbeddedDepthData`).
+///
+/// Returns `(DepthMap, using_fallback_depth)`.
+pub fn estimate_depth_for_image_with_embedded(
+    registry: &ModelRegistry,
+    image: &LinearRgbImage,
+    metadata: &PhotoMetadata,
+    embedded_depth: Option<&EmbeddedDepthData>,
+    choice: DepthEngineChoice,
+    preferred_variant: DepthModelVariant,
+    resolution: DepthResolution,
+) -> Result<(DepthMap, bool), CoreError> {
+    let f_px_hint = metadata.focal_length_px(image.width, image.height);
+    let request = DepthRequest { f_px_hint, resolution, guided_upsample: true };
 
     match choice {
         DepthEngineChoice::Synthetic => {
             let mut est = SyntheticDepthEstimator::new();
             Ok((est.estimate(image, &request)?, true))
+        }
+        DepthEngineChoice::Embedded => {
+            if let Some(emb) = embedded_depth {
+                return Ok((depth_map_from_embedded(emb, image, f_px_hint, true)?, false));
+            }
+            // Fall back cleanly to Auto if the photo has no embedded depth plane.
+            estimate_depth_for_image_with_embedded(
+                registry,
+                image,
+                metadata,
+                None,
+                DepthEngineChoice::Auto,
+                preferred_variant,
+                resolution,
+            )
         }
         DepthEngineChoice::DepthPro2(variant) => {
             let depth = run_coreml_depth(registry, variant, image, &request)?;
@@ -595,11 +878,11 @@ pub fn estimate_depth_for_image(
                 match run_coreml_depth(registry, preferred_variant, image, &request) {
                     Ok(depth) => return Ok((depth, false)),
                     Err(err) => {
-                        eprintln!("ErisCamera: Core ML Depth Pro 2 failed ({err}); falling back to synthetic depth");
+                        eprintln!("ErisCamera: Core ML Depth Pro 2 failed ({err}); falling back");
                     }
                 }
             }
-            // Try any other installed Depth Pro 2 variant before falling back to synthetic.
+            // Try any other installed Depth Pro 2 variant before falling back to embedded / synthetic.
             for variant in
                 [DepthModelVariant::Base, DepthModelVariant::Small, DepthModelVariant::Large, DepthModelVariant::Huge]
             {
@@ -609,6 +892,9 @@ pub fn estimate_depth_for_image(
                 {
                     return Ok((depth, false));
                 }
+            }
+            if let Some(emb) = embedded_depth {
+                return Ok((depth_map_from_embedded(emb, image, f_px_hint, true)?, false));
             }
             let mut est = SyntheticDepthEstimator::new();
             Ok((est.estimate(image, &request)?, true))

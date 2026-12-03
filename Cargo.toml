@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/eriscamera-optics",
+    "crates/eriscamera-film",
     "crates/eriscamera-image",
     "crates/eriscamera-depth",
     "crates/eriscamera-render",
@@ -17,6 +18,7 @@ repository = "https://github.com/Eriskii/ErisCamera"
 
 [workspace.dependencies]
 eriscamera-optics = { path = "crates/eriscamera-optics" }
+eriscamera-film = { path = "crates/eriscamera-film" }
 eriscamera-image = { path = "crates/eriscamera-image" }
 eriscamera-depth = { path = "crates/eriscamera-depth" }
 eriscamera-render = { path = "crates/eriscamera-render" }

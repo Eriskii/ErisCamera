@@ -524,6 +524,7 @@ dependencies = [
  "dispatch2",
  "eriscamera-core",
  "eriscamera-depth",
+ "eriscamera-film",
  "eriscamera-image",
  "eriscamera-optics",
  "eriscamera-render",
@@ -545,6 +546,7 @@ name = "eriscamera-core"
 version = "0.1.0"
 dependencies = [
  "eriscamera-depth",
+ "eriscamera-film",
  "eriscamera-image",
  "eriscamera-optics",
  "eriscamera-render",
@@ -564,6 +566,18 @@ dependencies = [
  "objc2",
  "objc2-core-ml",
  "objc2-foundation",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "eriscamera-film"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "png 0.18.1",
  "rayon",
  "serde",
  "serde_json",
@@ -608,6 +622,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "eriscamera-depth",
+ "eriscamera-film",
  "eriscamera-image",
  "eriscamera-optics",
  "half",

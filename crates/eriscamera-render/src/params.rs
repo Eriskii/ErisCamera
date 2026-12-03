@@ -164,6 +164,44 @@ pub struct RenderParams {
     /// Dimensionless Reissner-Nordström charge ratio `q` in `[0.0, 1.0]` for charged black-hole lensing.
     #[serde(default)]
     pub field_warp_charge: f32,
+    /// When `true`, runs an optical-only unclipped scene-referred linear pass (for Linear DNG /
+    /// 32-bit float TIFF export), skipping stylized display micro-contrast curves.
+    #[serde(default)]
+    pub linear_passthrough: bool,
+    /// Taking camera's physical aperture f-number from EXIF (`0.0` if unknown).
+    #[serde(default)]
+    pub source_f_number: f32,
+    /// Taking camera's sensor crop factor relative to 35mm full-frame (`0.0` if unknown).
+    #[serde(default)]
+    pub source_crop_factor: f32,
+    /// When `true` (default), subtracts the taking lens's native geometric blur radius in
+    /// quadrature (`sqrt(max(0, r_target^2 - r_native^2))`) to prevent double-blurring.
+    #[serde(default = "default_true")]
+    pub subtract_native_blur: bool,
+    /// DNG `FixVignetteRadial` polynomial gains `[k0, k1, k2, k3]` from the source camera.
+    #[serde(default)]
+    pub native_vignette_k: [f32; 4],
+    /// DNG `WarpRectilinear` radial distortion coefficients `[kr0, kr1, kr2, kr3]` from the source camera.
+    #[serde(default)]
+    pub native_distortion_k: [f32; 4],
+    /// When `true` (default), neutralizes native taking-lens vignetting & radial distortion
+    /// (from DNG `OpcodeList`) before applying the emulated lens optics.
+    #[serde(default = "default_true")]
+    pub compensate_taking_lens: bool,
+    /// Original capture exposure value `EV_100` from EXIF (`0.0` if unknown).
+    #[serde(default)]
+    pub capture_ev100: f32,
+    /// Original capture ISO sensitivity from EXIF (`0` if unknown).
+    #[serde(default)]
+    pub capture_iso: u32,
+    /// Original capture shutter duration in seconds from EXIF (`0.0` if unknown).
+    #[serde(default)]
+    pub capture_shutter_s: f32,
+    /// When `true` and a [`eriscamera_film::FilmGpuPackage`] has been uploaded to the renderer,
+    /// runs Pass 5 (ray-traced halation, Mie irradiation, photochemical 3D LUT, and silver-halide
+    /// / dye-cloud grain). Automatically skipped when `linear_passthrough` is `true`.
+    #[serde(default)]
+    pub film_enabled: bool,
 }
 
 impl Default for RenderParams {
@@ -198,6 +236,17 @@ impl Default for RenderParams {
             field_warp_param: 0.0,
             field_warp_spin: 0.0,
             field_warp_charge: 0.0,
+            linear_passthrough: false,
+            source_f_number: 0.0,
+            source_crop_factor: 0.0,
+            subtract_native_blur: true,
+            native_vignette_k: [0.0; 4],
+            native_distortion_k: [0.0; 4],
+            compensate_taking_lens: true,
+            capture_ev100: 0.0,
+            capture_iso: 0,
+            capture_shutter_s: 0.0,
+            film_enabled: false,
         }
     }
 }
@@ -282,6 +331,7 @@ impl RenderParams {
             field_warp_param,
             field_warp_spin,
             field_warp_charge,
+            ..Self::default()
         }
     }
 }

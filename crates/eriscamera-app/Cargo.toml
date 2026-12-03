@@ -15,6 +15,7 @@ path = "src/main.rs"
 clap.workspace = true
 eriscamera-core.workspace = true
 eriscamera-depth.workspace = true
+eriscamera-film.workspace = true
 eriscamera-image.workspace = true
 eriscamera-optics.workspace = true
 eriscamera-render.workspace = true

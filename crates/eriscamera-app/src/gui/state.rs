@@ -12,13 +12,14 @@ use std::thread;
 
 use dispatch2::DispatchQueue;
 use eriscamera_core::{
-    DepthEngineChoice, ErisCameraEngine, PhotoSession, estimate_depth_for_image, next_photo_id, prepend_banner_linear,
-    prepend_banner_rgba8, render_lens_banner_rgba8,
+    DepthEngineChoice, ErisCameraEngine, PhotoSession, estimate_depth_for_image_with_embedded, next_photo_id,
+    prepend_banner_linear, prepend_banner_rgba8, render_lens_and_film_banner_rgba8,
 };
 use eriscamera_depth::{DepthModelVariant, ModelComponent};
+use eriscamera_film::{FilmProcessSettings, FilmStock, find_film, render_film_diagram_png};
 use eriscamera_image::{
-    ColorSpace, DecodeOptions, ExportFormat, ToneMapCurve, export_image, export_rgba8_display, load_photo,
-    smart_export_format,
+    ColorSpace, DecodeOptions, ExportFormat, ToneMapCurve, export_image_with_metadata,
+    export_rgba8_display_with_metadata, load_photo, smart_export_format,
 };
 use eriscamera_optics::{
     AberrationOverrides, Lens3dCamera, LensPrescription, PerspectiveMode, PsfAtlasConfig, SpectralTarget,
@@ -43,6 +44,7 @@ use objc2_uniform_type_identifiers::{
 
 use crate::coords::{ViewportGeometry, next_focus_offset_uv, pan_by_delta, zoom_around_cursor};
 use crate::gui::controls::{Action, make_semantic_label};
+use crate::gui::film_editor::{FilmEditorEvent, FilmEditorWindow};
 use crate::gui::inspector::{InspectorPanel, InspectorSyncState, UiAction, tier_label};
 use crate::gui::lens_editor::{LensEditorEvent, LensEditorWindow, make_lens_slug};
 use crate::gui::lens_picker::{
@@ -113,6 +115,7 @@ pub struct AppController {
     ui: OnceCell<UiHandles>,
     lens_picker: OnceCell<LensPickerWindow>,
     lens_editor: OnceCell<LensEditorWindow>,
+    film_editor: OnceCell<FilmEditorWindow>,
     lens_viewer_3d: OnceCell<LensViewer3dWindow>,
     picker_generation: Arc<AtomicU64>,
     picker_preview_sig: RefCell<Option<(u64, i32, bool)>>,
@@ -148,6 +151,7 @@ impl AppController {
             ui: OnceCell::new(),
             lens_picker: OnceCell::new(),
             lens_editor: OnceCell::new(),
+            film_editor: OnceCell::new(),
             lens_viewer_3d: OnceCell::new(),
             picker_generation: Arc::new(AtomicU64::new(0)),
             picker_preview_sig: RefCell::new(None),
@@ -176,6 +180,9 @@ impl AppController {
         }
         if let Some(editor) = self.lens_editor.get() {
             editor.close();
+        }
+        if let Some(film_ed) = self.film_editor.get() {
+            film_ed.close();
         }
         if let Some(viewer) = self.lens_viewer_3d.get() {
             viewer.close();
@@ -223,6 +230,7 @@ impl AppController {
                 target_color_space: st.engine.config.output_color_space,
                 sdr_highlight_expansion: st.engine.config.sdr_highlight_expansion,
                 exposure_bias_ev: 0.0,
+                raw_decode_mode: st.engine.config.raw_decode_mode,
             };
             (st.load_generation, st.engine.registry.clone(), st.engine.config.clone(), opts, next_photo_id())
         };
@@ -231,10 +239,11 @@ impl AppController {
         thread::spawn(move || {
             let result = (|| -> Result<PhotoSession, String> {
                 let photo = load_photo(&path, &decode_opts).map_err(|e| e.to_string())?;
-                let (depth, using_fallback) = estimate_depth_for_image(
+                let (depth, using_fallback) = estimate_depth_for_image_with_embedded(
                     &registry,
                     &photo.image,
                     &photo.metadata,
+                    photo.embedded_depth.as_ref(),
                     DepthEngineChoice::Auto,
                     config.depth_model,
                     config.depth_resolution,
@@ -254,7 +263,7 @@ impl AppController {
                     st.busy_depth = false;
                     match result {
                         Ok(mut session) => {
-                            // Preserve currently selected lens / override / aperture / character if user already tuned them.
+                            // Preserve currently selected lens / override / aperture / character / film if user already tuned them.
                             if let Some(prev) = st.session.as_ref() {
                                 session.unconstrained_aperture = prev.unconstrained_aperture;
                                 if let Some(override_lens) = prev.active_lens_override.clone() {
@@ -268,6 +277,14 @@ impl AppController {
                                 session.character = prev.character;
                                 session.set_realistic_materials(prev.realistic_materials);
                                 session.show_lens_banner = prev.show_lens_banner;
+                                session.subtract_native_blur = prev.subtract_native_blur;
+                                session.compensate_taking_lens = prev.compensate_taking_lens;
+                                session.preserve_exif_on_export = prev.preserve_exif_on_export;
+                                session.selected_film_id = prev.selected_film_id.clone();
+                                session.active_film_override = prev.active_film_override.clone();
+                                let new_shutter = session.full_photo.metadata.exposure_time_s;
+                                session.film_settings = prev.film_settings;
+                                session.film_settings.shutter_time_s = new_shutter;
                             } else if let Some(default_id) = st.engine.config.default_lens_id.clone() {
                                 st.engine.select_lens_for_session(&mut session, Some(&default_id));
                                 session.set_f_stop(st.engine.config.default_aperture);
@@ -294,20 +311,37 @@ impl AppController {
 
     /// Recomputes the depth map for the currently loaded session on a background thread.
     pub fn rerun_depth_async(&self) {
+        self.recompute_depth_async(None);
+    }
+
+    /// Switches the active session to container-embedded Apple Portrait / LiDAR depth if present.
+    pub fn use_embedded_depth_async(&self) {
+        self.recompute_depth_async(Some(DepthEngineChoice::Embedded));
+    }
+
+    fn recompute_depth_async(&self, explicit_choice: Option<DepthEngineChoice>) {
         let job = {
             let mut st = self.state.borrow_mut();
             let AppState { session, busy_depth, status_message, engine, .. } = &mut *st;
             let Some(sess) = session.as_ref() else {
                 return;
             };
+            if explicit_choice == Some(DepthEngineChoice::Embedded) && sess.full_photo.embedded_depth.is_none() {
+                return;
+            }
             *busy_depth = true;
             let variant = engine.config.depth_model;
             let res = engine.config.depth_resolution;
-            *status_message = Some(format!("Running Depth Pro 2 ({})…", tier_label(variant)));
+            *status_message = Some(if explicit_choice == Some(DepthEngineChoice::Embedded) {
+                "Applying embedded LiDAR / Portrait depth…".to_string()
+            } else {
+                format!("Running Depth Pro 2 ({})…", tier_label(variant))
+            });
             (
                 sess.photo_id,
                 sess.full_photo.image.clone(),
                 sess.full_photo.metadata.clone(),
+                sess.full_photo.embedded_depth.clone(),
                 engine.registry.clone(),
                 variant,
                 res,
@@ -315,15 +349,25 @@ impl AppController {
         };
         self.sync_ui_only();
 
-        let (orig_photo_id, image, metadata, registry, variant, res) = job;
+        let (orig_photo_id, image, metadata, embedded_depth, registry, variant, res) = job;
         thread::spawn(move || {
-            let choice = if registry.is_installed(ModelComponent::Depth(variant)) {
-                DepthEngineChoice::DepthPro2(variant)
-            } else {
-                DepthEngineChoice::Auto
-            };
-            let result =
-                estimate_depth_for_image(&registry, &image, &metadata, choice, variant, res).map_err(|e| e.to_string());
+            let choice = explicit_choice.unwrap_or_else(|| {
+                if registry.is_installed(ModelComponent::Depth(variant)) {
+                    DepthEngineChoice::DepthPro2(variant)
+                } else {
+                    DepthEngineChoice::Auto
+                }
+            });
+            let result = estimate_depth_for_image_with_embedded(
+                &registry,
+                &image,
+                &metadata,
+                embedded_depth.as_ref(),
+                choice,
+                variant,
+                res,
+            )
+            .map_err(|e| e.to_string());
 
             on_main_controller(move |ctrl| {
                 {
@@ -547,6 +591,162 @@ impl AppController {
                 }
                 self.render_and_sync();
             }
+
+            // --- Physically-Simulated Film Emulation controls ---
+            UiAction::OpenFilmEditor => self.open_film_editor(),
+            UiAction::ImportFilm => self.prompt_import_film(),
+            UiAction::ExportFilm => self.prompt_export_film(),
+            UiAction::SelectFilm(film_id) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    let AppState { engine, session, .. } = &mut *st;
+                    let resolved = film_id.as_deref().and_then(|id| engine.find_any_film(id)).map(|s| s.id);
+                    if let Some(s) = session.as_mut() {
+                        engine.select_film_for_session(s, resolved.as_deref());
+                    }
+                    engine.config.default_film_id = resolved;
+                    let _ = engine.config.save();
+                }
+                self.render_and_sync();
+                self.sync_film_editor_if_open();
+            }
+            UiAction::SetFilmFormat(fmt) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        s.film_settings.format = fmt;
+                    }
+                    st.engine.config.film_settings.format = fmt;
+                    let _ = st.engine.config.save();
+                }
+                self.render_and_sync();
+            }
+            UiAction::SetFilmOutputMode(mode) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        s.film_settings.output_mode = mode;
+                    }
+                    st.engine.config.film_settings.output_mode = mode;
+                    let _ = st.engine.config.save();
+                }
+                self.render_and_sync();
+            }
+            UiAction::SetFilmPushPull(stops) => {
+                let clamped = stops.clamp(-2.0, 3.0);
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        s.film_settings.push_pull_stops = clamped;
+                    }
+                    st.engine.config.film_settings.push_pull_stops = clamped;
+                }
+                self.render_frame_only();
+                self.sync_ui_only();
+            }
+            UiAction::SetFilmHalationStrength(v) => {
+                let clamped = v.clamp(0.0, 2.5);
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        s.film_settings.halation_strength = clamped;
+                    }
+                    st.engine.config.film_settings.halation_strength = clamped;
+                }
+                self.render_frame_only();
+                self.sync_hud_only();
+            }
+            UiAction::SetFilmGrainStrength(v) => {
+                let clamped = v.clamp(0.0, 2.0);
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        s.film_settings.grain_strength = clamped;
+                    }
+                    st.engine.config.film_settings.grain_strength = clamped;
+                }
+                self.render_frame_only();
+                self.sync_hud_only();
+            }
+            UiAction::SetFilmStripRemjet(enabled) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.session.as_mut() {
+                        s.film_settings.strip_remjet = enabled;
+                    }
+                    st.engine.config.film_settings.strip_remjet = enabled;
+                    let _ = st.engine.config.save();
+                }
+                self.render_and_sync();
+            }
+            UiAction::SaveFilmDiagram => self.prompt_and_save_film_diagram(),
+            UiAction::ResetFilm => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    let mut defs = FilmProcessSettings::default();
+                    if let Some(s) = st.session.as_mut() {
+                        defs.shutter_time_s = s.full_photo.metadata.exposure_time_s;
+                        s.film_settings = defs;
+                    }
+                    st.engine.config.film_settings = FilmProcessSettings::default();
+                    let _ = st.engine.config.save();
+                }
+                self.render_and_sync();
+            }
+
+            // --- RAW & EXIF Intelligence controls ---
+            UiAction::SetRawDecodeMode(mode) => {
+                let reload_path = {
+                    let mut st = self.state.borrow_mut();
+                    st.engine.config.raw_decode_mode = mode;
+                    let _ = st.engine.config.save();
+                    if let Some(s) = st.session.as_mut() {
+                        s.raw_decode_mode = mode;
+                        if s.full_photo.metadata.is_raw { s.source_path.clone() } else { None }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(path) = reload_path {
+                    self.open_photo_async(path);
+                } else {
+                    self.sync_ui_only();
+                }
+            }
+            UiAction::SetSubtractNativeBlur(enabled) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.engine.config.subtract_native_blur = enabled;
+                    if let Some(s) = st.session.as_mut() {
+                        s.subtract_native_blur = enabled;
+                    }
+                    let _ = st.engine.config.save();
+                }
+                self.render_and_sync();
+            }
+            UiAction::SetCompensateTakingLens(enabled) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.engine.config.compensate_taking_lens = enabled;
+                    if let Some(s) = st.session.as_mut() {
+                        s.compensate_taking_lens = enabled;
+                    }
+                    let _ = st.engine.config.save();
+                }
+                self.render_and_sync();
+            }
+            UiAction::SetPreserveExif(enabled) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.engine.config.preserve_exif_on_export = enabled;
+                    if let Some(s) = st.session.as_mut() {
+                        s.preserve_exif_on_export = enabled;
+                    }
+                    let _ = st.engine.config.save();
+                }
+                self.sync_ui_only();
+            }
+            UiAction::UseEmbeddedDepth => self.use_embedded_depth_async(),
             UiAction::SelectDepthModel(variant) => {
                 let should_rerun = {
                     let mut st = self.state.borrow_mut();
@@ -1278,6 +1478,234 @@ impl AppController {
         let _ = self.lens_editor.set(editor);
     }
 
+    /// Opens or focuses the floating native macOS **Film Lab** Emulsion & Chemistry Designer window.
+    pub fn open_film_editor(&self) {
+        let (initial_stock, settings, presets) = {
+            let st = self.state.borrow();
+            let stock = st
+                .session
+                .as_ref()
+                .and_then(PhotoSession::active_film)
+                .or_else(|| st.engine.config.default_film_id.as_deref().and_then(|id| st.engine.find_any_film(id)))
+                .unwrap_or_else(|| find_film("kodak-portra-400").expect("portra exists"));
+            let settings = st.session.as_ref().map_or(st.engine.config.film_settings, |s| s.film_settings);
+            (stock, settings, st.engine.all_films())
+        };
+
+        // Automatically activate the film on the session if the user opened Film Lab from Digital Off!
+        let activated_from_off = {
+            let mut st = self.state.borrow_mut();
+            if let Some(s) = st.session.as_mut()
+                && s.selected_film_id.is_none()
+            {
+                s.select_film_stock(initial_stock.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if activated_from_off {
+            self.render_and_sync();
+        }
+
+        if let Some(editor) = self.film_editor.get() {
+            editor.sync_from_session(Some(&initial_stock), settings, presets);
+            editor.show();
+            return;
+        }
+
+        let mtm = self.mtm;
+        let editor = FilmEditorWindow::new(mtm, initial_stock, settings, presets, move |event| {
+            let ctrl = ACTIVE_CONTROLLER.with(|slot| slot.borrow().upgrade());
+            let Some(ctrl) = ctrl else {
+                return;
+            };
+            match event {
+                FilmEditorEvent::LiveEdit { stock, settings, is_live_drag } => {
+                    ctrl.apply_live_film_edit(stock, settings, is_live_drag)
+                }
+                FilmEditorEvent::ImportFilm => ctrl.prompt_import_film(),
+                FilmEditorEvent::ExportFilm(stock) => ctrl.prompt_export_film_stock(&stock),
+                FilmEditorEvent::SaveToLibrary(stock) => ctrl.save_film_to_library(stock),
+            }
+        });
+        editor.show();
+        let _ = self.film_editor.set(editor);
+    }
+
+    /// Applies a live custom emulsion edit from Film Lab onto the active session, using fast `17^3`
+    /// live LUT baking during slider drags (~2 ms) and full `33^3` quality on release!
+    pub fn apply_live_film_edit(&self, stock: FilmStock, settings: FilmProcessSettings, is_live_drag: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(s) = st.session.as_mut() {
+                s.select_film_stock(stock);
+                s.film_settings = settings;
+            }
+            st.engine.config.film_settings = settings;
+        }
+        self.render_frame_live(is_live_drag);
+        self.sync_ui_only();
+    }
+
+    fn sync_film_editor_if_open(&self) {
+        let Some(editor) = self.film_editor.get() else {
+            return;
+        };
+        let (active_stock, settings, presets) = {
+            let st = self.state.borrow();
+            let stock = st
+                .session
+                .as_ref()
+                .and_then(PhotoSession::active_film)
+                .or_else(|| st.engine.config.default_film_id.as_deref().and_then(|id| st.engine.find_any_film(id)));
+            let settings = st.session.as_ref().map_or(st.engine.config.film_settings, |s| s.film_settings);
+            (stock, settings, st.engine.all_films())
+        };
+        editor.sync_from_session(active_stock.as_ref(), settings, presets);
+    }
+
+    fn save_film_to_library(&self, mut stock: FilmStock) {
+        let result = {
+            let mut st = self.state.borrow_mut();
+            if stock.id.trim().is_empty() {
+                stock.id = make_lens_slug(&stock.full_name);
+            }
+            let res = st.engine.save_custom_film(stock.clone()).map_err(|e| e.to_string());
+            if res.is_ok() {
+                if let Some(s) = st.session.as_mut() {
+                    s.select_film_stock(stock.clone());
+                }
+                st.engine.config.default_film_id = Some(stock.id.clone());
+                let _ = st.engine.config.save();
+                st.status_message = Some(format!("Saved '{}' to Film Library", stock.full_name));
+            }
+            res
+        };
+        match result {
+            Ok(_) => {
+                self.render_and_sync();
+                self.sync_film_editor_if_open();
+            }
+            Err(err) => self.show_error_alert("Could Not Save Film", &err),
+        }
+    }
+
+    /// Presents a native `NSOpenPanel` for `.erisfilm` / `.json` film stock files.
+    pub fn prompt_import_film(&self) {
+        let panel = NSOpenPanel::openPanel(self.mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(false);
+        panel.setTitle(Some(ns_string!("Import Custom Film Stock (.erisfilm)")));
+        panel.setMessage(Some(ns_string!("Select an ErisCamera .erisfilm or .json film preset.")));
+
+        let mut allowed_types = Vec::new();
+        if let Some(ut) = UTType::typeWithFilenameExtension(ns_string!("erisfilm")) {
+            allowed_types.push(ut);
+        }
+        let json_ut: &UTType = unsafe { UTTypeJSON };
+        let mut refs: Vec<&UTType> = allowed_types.iter().map(|t| &**t).collect();
+        refs.push(json_ut);
+        let arr = NSArray::from_slice(&refs);
+        unsafe {
+            let _: () = msg_send![&*panel, setAllowedContentTypes: &*arr];
+        }
+
+        NSApplication::sharedApplication(self.mtm).activate();
+        if panel.runModal() != NSModalResponseOK {
+            return;
+        }
+        let Some(path) = panel.URL().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string())) else {
+            return;
+        };
+
+        let result = {
+            let mut st = self.state.borrow_mut();
+            match st.engine.import_film_file(&path) {
+                Ok(stock) => {
+                    if let Some(s) = st.session.as_mut() {
+                        s.select_film_stock(stock.clone());
+                    }
+                    st.engine.config.default_film_id = Some(stock.id.clone());
+                    let _ = st.engine.config.save();
+                    st.status_message = Some(format!("Imported film '{}'", stock.full_name));
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.render_and_sync();
+                self.sync_film_editor_if_open();
+            }
+            Err(err) => self.show_error_alert("Could Not Import Film", &err),
+        }
+    }
+
+    /// Presents a native `NSSavePanel` to export the active session's film stock as `.erisfilm`.
+    pub fn prompt_export_film(&self) {
+        let maybe_stock = {
+            let st = self.state.borrow();
+            st.session
+                .as_ref()
+                .and_then(PhotoSession::active_film)
+                .or_else(|| st.engine.config.default_film_id.as_deref().and_then(|id| st.engine.find_any_film(id)))
+        };
+        let Some(stock) = maybe_stock else {
+            self.show_error_alert(
+                "No Active Film Stock",
+                "Select or create a film stock before exporting an .erisfilm file.",
+            );
+            return;
+        };
+        self.prompt_export_film_stock(&stock);
+    }
+
+    /// Presents a native `NSSavePanel` to export an explicit [`FilmStock`] as `.erisfilm` JSON.
+    pub fn prompt_export_film_stock(&self, stock: &FilmStock) {
+        let panel = NSSavePanel::savePanel(self.mtm);
+        let default_name = format!("{}.erisfilm", make_lens_slug(&stock.id));
+        panel.setTitle(Some(ns_string!("Export Film Stock (.erisfilm)")));
+        panel.setNameFieldStringValue(&NSString::from_str(&default_name));
+        panel.setAllowsOtherFileTypes(true);
+
+        if let Some(eris_ut) = UTType::typeWithFilenameExtension(ns_string!("erisfilm")) {
+            let json_ut: &UTType = unsafe { UTTypeJSON };
+            let arr = NSArray::from_slice(&[&*eris_ut, json_ut]);
+            unsafe {
+                let _: () = msg_send![&*panel, setAllowedContentTypes: &*arr];
+            }
+        }
+
+        NSApplication::sharedApplication(self.mtm).activate();
+        if panel.runModal() != NSModalResponseOK {
+            return;
+        }
+        let Some(mut out_path) = panel.URL().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string())) else {
+            return;
+        };
+        if out_path.extension().is_none() {
+            out_path.set_extension("erisfilm");
+        }
+
+        let res = {
+            let mut st = self.state.borrow_mut();
+            let r = st.engine.export_film_file(stock, &out_path).map_err(|e| e.to_string());
+            if r.is_ok() {
+                let fname = out_path.file_name().and_then(|s| s.to_str()).unwrap_or("film.erisfilm");
+                st.status_message = Some(format!("Exported {fname}"));
+            }
+            r
+        };
+
+        self.sync_ui_only();
+        if let Err(err) = res {
+            self.show_error_alert("Could Not Export Film", &err);
+        }
+    }
+
     /// Opens or focuses the floating interactive 3D Lens Viewer window.
     pub fn open_lens_3d_viewer(&self) {
         let (lens, f_stop) = {
@@ -1564,6 +1992,9 @@ impl AppController {
             ExportFormat::Png8 => 2,
             ExportFormat::Png16 => 3,
             ExportFormat::Tiff16 => 4,
+            ExportFormat::Tiff32Float => 5,
+            ExportFormat::Dng16 => 6,
+            ExportFormat::DngFloat32 => 7,
         };
         let default_ext = default_format.file_extension();
 
@@ -1573,6 +2004,9 @@ impl AppController {
                 2 => (ExportFormat::Png8, "png"),
                 3 => (ExportFormat::Png16, "png"),
                 4 => (ExportFormat::Tiff16, "tiff"),
+                5 => (ExportFormat::Tiff32Float, "tiff"),
+                6 => (ExportFormat::Dng16, "dng"),
+                7 => (ExportFormat::DngFloat32, "dng"),
                 _ => (ExportFormat::Jpeg { quality: 92 }, "jpg"),
             }
         };
@@ -1580,10 +2014,12 @@ impl AppController {
         let apply_panel_format = |panel: &NSSavePanel, idx: isize| {
             let (_, ext) = format_for_idx(idx);
             let heic_ut = UTType::typeWithIdentifier(ns_string!("public.heic"));
+            let dng_ut = UTType::typeWithFilenameExtension(ns_string!("dng"));
             let ut_ref: Option<&UTType> = match idx {
                 1 => heic_ut.as_deref(),
                 2 | 3 => Some(unsafe { UTTypePNG }),
-                4 => Some(unsafe { UTTypeTIFF }),
+                4 | 5 => Some(unsafe { UTTypeTIFF }),
+                6 | 7 => dng_ut.as_deref().or(Some(unsafe { UTTypeRAWImage })),
                 _ => Some(unsafe { UTTypeJPEG }),
             };
             if let Some(ut) = ut_ref {
@@ -1608,7 +2044,7 @@ impl AppController {
         panel.setNameFieldStringValue(&NSString::from_str(&format!("{suggested_stem}.{default_ext}")));
 
         // Format selector accessory view using native semantic `labelColor` for Light & Dark Mode.
-        let acc = NSView::initWithFrame(NSView::alloc(self.mtm), CGRect::new(CGPoint::ZERO, CGSize::new(330.0, 38.0)));
+        let acc = NSView::initWithFrame(NSView::alloc(self.mtm), CGRect::new(CGPoint::ZERO, CGSize::new(364.0, 38.0)));
         let lbl = make_semantic_label(
             self.mtm,
             "Format:",
@@ -1616,12 +2052,12 @@ impl AppController {
             &color_label(),
             NSTextAlignment::Right,
         );
-        lbl.setFrame(CGRect::new(CGPoint::new(6.0, 10.0), CGSize::new(64.0, 18.0)));
+        lbl.setFrame(CGRect::new(CGPoint::new(6.0, 10.0), CGSize::new(60.0, 18.0)));
         acc.addSubview(&lbl);
 
         let popup = NSPopUpButton::initWithFrame_pullsDown(
             NSPopUpButton::alloc(self.mtm),
-            CGRect::new(CGPoint::new(76.0, 6.0), CGSize::new(244.0, 26.0)),
+            CGRect::new(CGPoint::new(72.0, 6.0), CGSize::new(284.0, 26.0)),
             false,
         );
         let titles = [
@@ -1630,6 +2066,9 @@ impl AppController {
             NSString::from_str("PNG 8-bit (Lossless)"),
             NSString::from_str("PNG 16-bit (Archival)"),
             NSString::from_str("TIFF 16-bit (Archival)"),
+            NSString::from_str("TIFF 32-bit Float (Linear HDR)"),
+            NSString::from_str("Linear DNG 16-bit (RAW Pass-Through)"),
+            NSString::from_str("Linear DNG 32-bit Float (HDR RAW)"),
         ];
         popup.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
         popup.selectItemAtIndex(default_idx);
@@ -1645,13 +2084,18 @@ impl AppController {
                 2 => (ExportFormat::Png8, "png"),
                 3 => (ExportFormat::Png16, "png"),
                 4 => (ExportFormat::Tiff16, "tiff"),
+                5 => (ExportFormat::Tiff32Float, "tiff"),
+                6 => (ExportFormat::Dng16, "dng"),
+                7 => (ExportFormat::DngFloat32, "dng"),
                 _ => (ExportFormat::Jpeg { quality: 92 }, "jpg"),
             };
             let heic_ut = UTType::typeWithIdentifier(ns_string!("public.heic"));
+            let dng_ut = UTType::typeWithFilenameExtension(ns_string!("dng"));
             let ut_ref: Option<&UTType> = match idx {
                 1 => heic_ut.as_deref(),
                 2 | 3 => Some(unsafe { UTTypePNG }),
-                4 => Some(unsafe { UTTypeTIFF }),
+                4 | 5 => Some(unsafe { UTTypeTIFF }),
+                6 | 7 => dng_ut.as_deref().or(Some(unsafe { UTTypeRAWImage })),
                 _ => Some(unsafe { UTTypeJPEG }),
             };
             if let Some(ut) = ut_ref {
@@ -1697,12 +2141,22 @@ impl AppController {
             let Some(sess) = session.as_ref() else {
                 return;
             };
-            *status_message = Some("Exporting full-resolution…".to_string());
-            let res = engine.render_session_readback(renderer, sess, true);
+            *status_message = Some(if format.is_linear_raw() {
+                "Exporting Linear RAW pass-through…".to_string()
+            } else {
+                "Exporting full-resolution…".to_string()
+            });
+            let res = if format.is_linear_raw() {
+                engine.render_session_linear_passthrough_readback(renderer, sess, true)
+            } else {
+                engine.render_session_readback(renderer, sess, true)
+            };
             (
                 res,
                 sess.view_mode,
                 sess.selected_lens_id.is_none(),
+                sess.active_film().is_some(),
+                sess.film_summary_label(),
                 sess.character.tonemap_curve,
                 sess.character.highlight_rolloff,
                 sess.output_color_space,
@@ -1710,6 +2164,7 @@ impl AppController {
                 sess.active_lens(),
                 sess.f_stop,
                 sess.focus_distance_m,
+                sess.export_metadata(),
             )
         };
         self.sync_ui_only();
@@ -1718,6 +2173,8 @@ impl AppController {
             readback,
             view_mode,
             is_bypass_lens,
+            has_film,
+            film_note,
             curve,
             rolloff,
             color_space,
@@ -1725,66 +2182,102 @@ impl AppController {
             active_lens,
             f_stop,
             focus_distance_m,
+            export_meta,
         ) = render_res;
         match readback {
             Ok(rendered) => {
                 let (tonemap, eff_rolloff) = match view_mode {
                     ViewMode::DepthHeatmap => (ToneMapCurve::None, 0.0),
                     ViewMode::Bypass => (ToneMapCurve::Natural, 1.0),
-                    _ if is_bypass_lens => (ToneMapCurve::Natural, 1.0),
+                    _ if has_film || is_bypass_lens => (ToneMapCurve::Natural, 1.0),
                     _ => (curve, rolloff),
                 };
                 thread::spawn(move || {
-                    let banner = if show_lens_banner {
-                        Some(render_lens_banner_rgba8(
-                            active_lens.as_ref(),
-                            f_stop,
-                            focus_distance_m,
-                            rendered.linear.width,
-                            rendered.linear.height,
-                        ))
+                    let enc = if format.is_linear_raw() {
+                        export_image_with_metadata(
+                            &out_path,
+                            &rendered.linear,
+                            format,
+                            ToneMapCurve::None,
+                            0.0,
+                            color_space,
+                            Some(&export_meta),
+                        )
+                        .map_err(|e| e.to_string())
                     } else {
-                        None
-                    };
-                    let enc = match format {
-                        ExportFormat::Jpeg { .. } | ExportFormat::Heic { .. } | ExportFormat::Png8 => {
-                            if let Some((banner_h, banner_rgba)) = banner {
-                                let combined = prepend_banner_rgba8(
-                                    &banner_rgba,
-                                    banner_h,
-                                    &rendered.srgb_rgba8,
-                                    rendered.linear.width,
-                                    rendered.linear.height,
-                                );
-                                export_rgba8_display(
-                                    &out_path,
-                                    rendered.linear.width,
-                                    rendered.linear.height + banner_h,
-                                    &combined,
-                                    format,
-                                    color_space,
-                                )
-                                .map_err(|e| e.to_string())
-                            } else {
-                                export_rgba8_display(
-                                    &out_path,
-                                    rendered.linear.width,
-                                    rendered.linear.height,
-                                    &rendered.srgb_rgba8,
-                                    format,
-                                    color_space,
-                                )
-                                .map_err(|e| e.to_string())
+                        let banner = if show_lens_banner {
+                            Some(render_lens_and_film_banner_rgba8(
+                                active_lens.as_ref(),
+                                film_note.as_deref(),
+                                f_stop,
+                                focus_distance_m,
+                                rendered.linear.width,
+                                rendered.linear.height,
+                            ))
+                        } else {
+                            None
+                        };
+                        match format {
+                            ExportFormat::Jpeg { .. } | ExportFormat::Heic { .. } | ExportFormat::Png8 => {
+                                if let Some((banner_h, banner_rgba)) = banner {
+                                    let combined = prepend_banner_rgba8(
+                                        &banner_rgba,
+                                        banner_h,
+                                        &rendered.srgb_rgba8,
+                                        rendered.linear.width,
+                                        rendered.linear.height,
+                                    );
+                                    export_rgba8_display_with_metadata(
+                                        &out_path,
+                                        rendered.linear.width,
+                                        rendered.linear.height + banner_h,
+                                        &combined,
+                                        format,
+                                        color_space,
+                                        Some(&export_meta),
+                                    )
+                                    .map_err(|e| e.to_string())
+                                } else {
+                                    export_rgba8_display_with_metadata(
+                                        &out_path,
+                                        rendered.linear.width,
+                                        rendered.linear.height,
+                                        &rendered.srgb_rgba8,
+                                        format,
+                                        color_space,
+                                        Some(&export_meta),
+                                    )
+                                    .map_err(|e| e.to_string())
+                                }
                             }
-                        }
-                        ExportFormat::Png16 | ExportFormat::Tiff16 => {
-                            if let Some((banner_h, banner_rgba)) = banner {
-                                let combined = prepend_banner_linear(&banner_rgba, banner_h, &rendered.linear);
-                                export_image(&out_path, &combined, format, tonemap, eff_rolloff, color_space)
+                            ExportFormat::Png16 | ExportFormat::Tiff16 => {
+                                if let Some((banner_h, banner_rgba)) = banner {
+                                    let combined = prepend_banner_linear(&banner_rgba, banner_h, &rendered.linear);
+                                    export_image_with_metadata(
+                                        &out_path,
+                                        &combined,
+                                        format,
+                                        tonemap,
+                                        eff_rolloff,
+                                        color_space,
+                                        Some(&export_meta),
+                                    )
                                     .map_err(|e| e.to_string())
-                            } else {
-                                export_image(&out_path, &rendered.linear, format, tonemap, eff_rolloff, color_space)
+                                } else {
+                                    export_image_with_metadata(
+                                        &out_path,
+                                        &rendered.linear,
+                                        format,
+                                        tonemap,
+                                        eff_rolloff,
+                                        color_space,
+                                        Some(&export_meta),
+                                    )
                                     .map_err(|e| e.to_string())
+                                }
+                            }
+                            ExportFormat::Tiff32Float | ExportFormat::Dng16 | ExportFormat::DngFloat32 => {
+                                unreachable!("handled by is_linear_raw branch")
                             }
                         }
                     };
@@ -1822,6 +2315,74 @@ impl AppController {
                 self.show_error_alert("Export Failed", &msg);
             }
         }
+    }
+
+    /// Prompts for a PNG path and writes a high-resolution H&D sensitometric curve & emulsion
+    /// cross-section diagram for the currently selected photographic film stock.
+    fn prompt_and_save_film_diagram(&self) {
+        let info = {
+            let st = self.state.borrow();
+            let stock = st
+                .session
+                .as_ref()
+                .and_then(PhotoSession::active_film)
+                .or_else(|| st.engine.config.default_film_id.as_deref().and_then(find_film));
+            let settings = st.session.as_ref().map_or(st.engine.config.film_settings, |s| s.film_settings);
+            stock.map(|s| (s, settings))
+        };
+        let Some((stock, settings)) = info else {
+            return;
+        };
+
+        let panel = NSSavePanel::savePanel(self.mtm);
+        let default_name = format!("{}-hd-diagram.png", stock.id);
+        panel.setTitle(Some(ns_string!("Save Film H&D & Emulsion Diagram")));
+        panel.setNameFieldStringValue(&NSString::from_str(&default_name));
+        let png_type: &UTType = unsafe { UTTypePNG };
+        let png_arr = NSArray::from_slice(&[png_type]);
+        unsafe {
+            let _: () = msg_send![&*panel, setAllowedContentTypes: &*png_arr];
+        }
+
+        NSApplication::sharedApplication(self.mtm).activate();
+        if panel.runModal() != NSModalResponseOK {
+            return;
+        }
+        let Some(out_path) = panel.URL().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string())) else {
+            return;
+        };
+
+        {
+            let mut st = self.state.borrow_mut();
+            st.status_message = Some(format!("Rendering {} H&D diagram…", stock.short_name));
+        }
+        self.sync_ui_only();
+
+        thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let bytes = render_film_diagram_png(&stock, &settings, 1440, 720).map_err(|e| e.to_string())?;
+                fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+                Ok(out_path.file_name().and_then(|s| s.to_str()).unwrap_or("film-diagram.png").to_string())
+            })();
+
+            on_main_controller(move |ctrl| {
+                let mut err_msg = None;
+                {
+                    let mut st = ctrl.state.borrow_mut();
+                    match result {
+                        Ok(fname) => st.status_message = Some(format!("Saved {fname}")),
+                        Err(err) => {
+                            st.status_message = Some(format!("Save failed: {err}"));
+                            err_msg = Some(err);
+                        }
+                    }
+                }
+                ctrl.sync_ui_only();
+                if let Some(err) = err_msg {
+                    ctrl.show_error_alert("Could Not Save Film Diagram", &err);
+                }
+            });
+        });
     }
 
     /// Prompts for a PNG path and writes either the optical cross-section ray diagram or PSF contact sheet.
@@ -2153,7 +2714,11 @@ fn build_empty_ui_sync_snapshot(st: &AppState) -> UiSyncSnapshot {
     let reg = &st.engine.registry;
     let advanced_mode = st.engine.config.advanced_mode;
 
-    let window_title = format_window_title(active_lens.as_ref(), f_stop);
+    let mut window_title = format_window_title(active_lens.as_ref(), f_stop);
+    let active_film = st.engine.config.default_film_id.as_deref().and_then(|id| st.engine.find_any_film(id));
+    if let Some(stock) = active_film.as_ref() {
+        window_title = format!("{window_title} · {}", stock.short_name);
+    }
     let window_subtitle = if let Some((comp, frac)) = st.download_progress {
         format!("Downloading {}… {}%", comp.display_name(), (frac * 100.0).round() as u32)
     } else if let Some(msg) = st.status_message.as_ref() {
@@ -2164,9 +2729,19 @@ fn build_empty_ui_sync_snapshot(st: &AppState) -> UiSyncSnapshot {
 
     let custom_lenses: Vec<(String, String)> =
         st.engine.custom_lenses().iter().map(|l| (l.id.clone(), l.full_name.clone())).collect();
+    let custom_films: Vec<(String, String)> =
+        st.engine.custom_films().iter().map(|f| (f.id.clone(), f.short_name.clone())).collect();
 
     let inspector = InspectorSyncState {
         exif_badge: "No Photo".to_string(),
+        exif_telemetry: "No camera EXIF loaded".to_string(),
+        is_raw: false,
+        raw_decode_mode: st.engine.config.raw_decode_mode,
+        has_embedded_depth: false,
+        has_native_lens_opcodes: false,
+        subtract_native_blur: st.engine.config.subtract_native_blur,
+        compensate_taking_lens: st.engine.config.compensate_taking_lens,
+        preserve_exif_on_export: st.engine.config.preserve_exif_on_export,
         selected_lens_id: st.engine.config.default_lens_id.clone(),
         active_lens,
         f_stop,
@@ -2176,6 +2751,10 @@ fn build_empty_ui_sync_snapshot(st: &AppState) -> UiSyncSnapshot {
         character: st.engine.config.character,
         realistic_materials: st.engine.config.realistic_materials,
         show_lens_banner: st.engine.config.show_lens_banner,
+        selected_film_id: st.engine.config.default_film_id.clone(),
+        active_film,
+        custom_films,
+        film_settings: st.engine.config.film_settings,
         depth_backend_name: "No Photo".to_string(),
         selected_tier: tier,
         selected_res: res,
@@ -2221,18 +2800,17 @@ fn build_ui_sync_snapshot(st: &AppState, sess: &PhotoSession) -> UiSyncSnapshot 
     let reg = &st.engine.registry;
     let advanced_mode = st.engine.config.advanced_mode;
 
-    let window_title = format_window_title(active_lens.as_ref(), sess.f_stop);
+    let mut window_title = format_window_title(active_lens.as_ref(), sess.f_stop);
+    if let Some(stock) = sess.active_film() {
+        window_title = format!("{window_title} · {}", stock.short_name);
+    }
     let window_subtitle = if let Some((comp, frac)) = st.download_progress {
         format!("Downloading {}… {}%", comp.display_name(), (frac * 100.0).round() as u32)
     } else if st.busy_depth {
         st.status_message.clone().unwrap_or_else(|| format!("Estimating Depth Pro 2 {}…", tier_label(tier)))
     } else {
         let meta = &sess.full_photo.metadata;
-        let depth_tag = if sess.using_fallback_depth {
-            "Synthetic Depth".to_string()
-        } else {
-            format!("Depth Pro 2 {}", tier_label(tier))
-        };
+        let depth_tag = sess.full_depth.backend_name.as_str();
         format!("{} · {}×{} · {} · {depth_tag}", sess.display_name, meta.width, meta.height, sess.source_lens_badge())
     };
 
@@ -2253,9 +2831,23 @@ fn build_ui_sync_snapshot(st: &AppState, sess: &PhotoSession) -> UiSyncSnapshot 
 
     let custom_lenses: Vec<(String, String)> =
         st.engine.custom_lenses().iter().map(|l| (l.id.clone(), l.full_name.clone())).collect();
+    let custom_films: Vec<(String, String)> =
+        st.engine.custom_films().iter().map(|f| (f.id.clone(), f.short_name.clone())).collect();
 
+    let meta = &sess.full_photo.metadata;
     let inspector = InspectorSyncState {
         exif_badge: sess.source_lens_badge(),
+        exif_telemetry: meta.detailed_telemetry(),
+        is_raw: meta.is_raw,
+        raw_decode_mode: sess.raw_decode_mode,
+        has_embedded_depth: sess.full_photo.embedded_depth.is_some(),
+        has_native_lens_opcodes: meta
+            .native_lens_correction
+            .as_ref()
+            .is_some_and(|c| c.has_vignette() || c.has_distortion()),
+        subtract_native_blur: sess.subtract_native_blur,
+        compensate_taking_lens: sess.compensate_taking_lens,
+        preserve_exif_on_export: sess.preserve_exif_on_export,
         selected_lens_id: sess.selected_lens_id.clone(),
         active_lens,
         f_stop: sess.f_stop,
@@ -2265,6 +2857,10 @@ fn build_ui_sync_snapshot(st: &AppState, sess: &PhotoSession) -> UiSyncSnapshot 
         character: sess.character,
         realistic_materials: sess.realistic_materials,
         show_lens_banner: sess.show_lens_banner,
+        selected_film_id: sess.selected_film_id.clone(),
+        active_film: sess.active_film(),
+        custom_films,
+        film_settings: sess.film_settings,
         depth_backend_name: sess.full_depth.backend_name.clone(),
         selected_tier: tier,
         selected_res: res,
@@ -2316,12 +2912,13 @@ fn build_hud_state(st: &AppState, sess: &PhotoSession) -> ViewportHudState {
             ViewMode::DepthHeatmap => " · Depth",
             ViewMode::SplitCompare { .. } => " · Split",
         };
+        let film_suffix = sess.active_film().map(|f| format!(" · {}", f.short_name)).unwrap_or_default();
         let focus_part = if focus_points.len() > 1 {
             format!("{:.2} m ({} pts)", sess.focus_distance_m, focus_points.len())
         } else {
             format!("{:.2} m", sess.focus_distance_m)
         };
-        format!("{ms:.1} ms · {focus_part} · {}×{}{mode_suffix}", meta.width, meta.height)
+        format!("{ms:.1} ms · {focus_part} · {}×{}{film_suffix}{mode_suffix}", meta.width, meta.height)
     };
 
     ViewportHudState {
@@ -2333,7 +2930,7 @@ fn build_hud_state(st: &AppState, sess: &PhotoSession) -> ViewportHudState {
         focus_points,
         advanced_mode: st.engine.config.advanced_mode,
         view_mode: if st.space_bypass_held { ViewMode::Bypass } else { sess.view_mode },
-        effective_bypass: st.space_bypass_held || sess.selected_lens_id.is_none(),
+        effective_bypass: st.space_bypass_held || (sess.selected_lens_id.is_none() && sess.selected_film_id.is_none()),
         telemetry_text,
         telemetry_busy: busy,
     }

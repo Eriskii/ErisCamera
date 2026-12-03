@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use eriscamera_depth::{DepthMap, DepthModelVariant, DistanceMapping};
-use eriscamera_image::{ColorSpace, DecodedPhoto, LinearRgbImage};
+use eriscamera_film::{FilmProcessSettings, FilmStock, find_film};
+use eriscamera_image::{ColorSpace, DecodedPhoto, ExportMetadata, LinearRgbImage, RawDecodeMode};
 use eriscamera_optics::{LensPrescription, find_lens};
 use eriscamera_render::{BokehQuality, OpticalCharacterParams, RenderParams, ViewMode};
 use serde::{Deserialize, Serialize};
@@ -14,11 +15,14 @@ use crate::config::AppConfig;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum DepthEngineChoice {
     /// Automatically uses Apple Depth Pro 2 Core ML (on macOS) if the requested variant is
-    /// installed, falling back seamlessly to `Synthetic` otherwise.
+    /// installed, falling back to container-embedded LiDAR/Portrait depth if present, then `Synthetic`.
     #[default]
     Auto,
     /// Explicitly requires Apple Depth Pro 2 Core ML with the specified tier (errors if missing).
     DepthPro2(DepthModelVariant),
+    /// Uses container-embedded auxiliary depth/disparity (e.g. Apple iPhone Portrait / LiDAR)
+    /// when present, falling back to `Auto` otherwise.
+    Embedded,
     /// Deterministic fast synthetic depth map (offline / testing).
     Synthetic,
 }
@@ -83,6 +87,21 @@ pub struct PhotoSession {
     /// When `true` (default), enables realistic Beer-Lambert absorption, Mie scattering haze, and
     /// subsurface diffusion blur for optical media; when `false`, media act as ideal lossless glass.
     pub realistic_materials: bool,
+    /// RAW decode mode used for this photo (`LinearPassThrough` vs `AppleCalibrated`).
+    pub raw_decode_mode: RawDecodeMode,
+    /// Subtracts the taking camera's native optical blur from EXIF (`FNumber` + crop factor) in quadrature.
+    pub subtract_native_blur: bool,
+    /// Neutralizes native taking-lens vignetting & radial distortion from DNG `OpcodeList` before
+    /// applying the emulated lens optics.
+    pub compensate_taking_lens: bool,
+    /// Preserves original EXIF + GPS metadata when exporting.
+    pub preserve_exif_on_export: bool,
+    /// Active physical film stock id (`None` = digital sensor / no film emulation).
+    pub selected_film_id: Option<String>,
+    /// Optional live-edited or custom/imported film stock overriding built-in catalog lookup.
+    pub active_film_override: Option<FilmStock>,
+    /// Physical photochemical film processing, format, push/pull, halation, and grain controls.
+    pub film_settings: FilmProcessSettings,
 }
 
 impl PhotoSession {
@@ -105,13 +124,28 @@ impl PhotoSession {
         };
 
         let focus_uv = [0.50, 0.50];
-        let focus_distance_m = full_depth.sample_robust_focus_meters(focus_uv[0], focus_uv[1]);
+        let sampled_center_m = full_depth.sample_robust_focus_meters(focus_uv[0], focus_uv[1]);
+        // Auto-initialize focus distance from EXIF `SubjectDistance` when it lies plausibly inside
+        // the scene's depth bounds; otherwise use robust center depth.
+        let focus_distance_m = full_photo
+            .metadata
+            .subject_distance_m
+            .filter(|&d| {
+                d.is_finite() && d >= (full_depth.min_m * 0.85).max(0.15) && d <= (full_depth.max_m * 1.15).min(200.0)
+            })
+            .unwrap_or(sampled_center_m);
 
         let selected_lens_id = config.default_lens_id.clone().filter(|id| find_lens(id).is_some());
         let f_stop = match selected_lens_id.as_deref().and_then(find_lens) {
             Some(lens) => clamp_aperture_for_mode(config.default_aperture, &lens, lens.allow_unconstrained_aperture),
             None => config.default_aperture.max(1.4),
         };
+
+        let selected_film_id = config.default_film_id.clone().filter(|id| find_film(id).is_some());
+        let mut film_settings = config.film_settings;
+        if film_settings.shutter_time_s.is_none() {
+            film_settings.shutter_time_s = full_photo.metadata.exposure_time_s;
+        }
 
         Self {
             photo_id,
@@ -136,7 +170,83 @@ impl PhotoSession {
             output_color_space: config.output_color_space,
             show_lens_banner: config.show_lens_banner,
             realistic_materials: config.realistic_materials,
+            raw_decode_mode: config.raw_decode_mode,
+            subtract_native_blur: config.subtract_native_blur,
+            compensate_taking_lens: config.compensate_taking_lens,
+            preserve_exif_on_export: config.preserve_exif_on_export,
+            selected_film_id,
+            active_film_override: None,
+            film_settings,
         }
+    }
+
+    /// Returns the active [`FilmStock`], or `None` when film emulation is disabled.
+    ///
+    /// Prefers `active_film_override` (used by live Film Lab edits and custom `.erisfilm` presets),
+    /// otherwise resolves `selected_film_id` from the built-in classic + exotic film catalogs.
+    pub fn active_film(&self) -> Option<FilmStock> {
+        self.active_film_override.clone().or_else(|| self.selected_film_id.as_deref().and_then(find_film))
+    }
+
+    /// Selects a built-in film stock by id or alias (`None` disables film emulation), clearing any override.
+    pub fn select_film(&mut self, film_id: Option<&str>) -> bool {
+        match film_id {
+            None => {
+                self.selected_film_id = None;
+                self.active_film_override = None;
+                true
+            }
+            Some(id) => {
+                if let Some(stock) = find_film(id) {
+                    self.selected_film_id = Some(stock.id);
+                    self.active_film_override = None;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Activates an explicit [`FilmStock`] (custom, imported, or live-edited in the Film Lab).
+    pub fn select_film_stock(&mut self, stock: FilmStock) {
+        self.selected_film_id = Some(stock.id.clone());
+        self.active_film_override = Some(stock);
+    }
+
+    /// Compact summary of the active film stock, format, and push/pull (e.g. `"Portra 400 · 35mm · +1 EV"`).
+    pub fn film_summary_label(&self) -> Option<String> {
+        let stock = self.active_film()?;
+        let fmt = self.film_settings.format.short_label();
+        let push = self.film_settings.push_pull_stops;
+        let remjet = if self.film_settings.strip_remjet { " · No Remjet" } else { "" };
+        if push.abs() >= 0.05 {
+            Some(format!("{} · {fmt} · {push:+.1} EV{remjet}", stock.short_name))
+        } else {
+            Some(format!("{} · {fmt}{remjet}", stock.short_name))
+        }
+    }
+
+    /// Builds an [`ExportMetadata`] bundle carrying original EXIF/GPS tags plus an `ImageDescription`
+    /// recording the emulated lens & film stock.
+    pub fn export_metadata(&self) -> ExportMetadata {
+        let mut note_parts = Vec::new();
+        if let Some(lens) = self.active_lens() {
+            let f_str =
+                if self.f_stop < 1.0 { format!("f/{:.2}", self.f_stop) } else { format!("f/{:.1}", self.f_stop) };
+            note_parts.push(format!("{} @ {f_str}", lens.full_name));
+        }
+        if let Some(film_label) = self.film_summary_label() {
+            note_parts.push(film_label);
+        }
+        let note = if note_parts.is_empty() {
+            None
+        } else {
+            Some(format!("Emulated via ErisCamera: {}", note_parts.join(" on ")))
+        };
+        let mut meta = ExportMetadata::from_source(self.full_photo.metadata.clone(), self.source_path.clone(), note);
+        meta.preserve_exif = self.preserve_exif_on_export;
+        meta
     }
 
     /// Toggles realistic material optics (Beer-Lambert spectral absorption, volumetric Mie
@@ -348,12 +458,28 @@ impl PhotoSession {
         params.character.bokeh_quality = quality;
         params.output_color_space = self.output_color_space;
         params.realistic_materials = self.realistic_materials;
+
+        // Wire EXIF camera aperture, sensor crop factor, DNG taking-lens opcodes, exposure
+        // telemetry, and film emulation enable flag directly into the GPU renderer.
+        let md = &self.full_photo.metadata;
+        params.source_f_number = md.f_number.unwrap_or(0.0);
+        params.source_crop_factor = md.effective_crop_factor().unwrap_or(0.0);
+        params.subtract_native_blur = self.subtract_native_blur;
+        params.compensate_taking_lens = self.compensate_taking_lens;
+        if let Some(corr) = md.native_lens_correction.as_ref() {
+            params.native_vignette_k = [corr.vignette_k[0], corr.vignette_k[1], corr.vignette_k[2], corr.vignette_k[3]];
+            params.native_distortion_k = corr.distortion_k;
+        }
+        params.capture_ev100 = md.ev100().unwrap_or(0.0);
+        params.capture_iso = md.iso.unwrap_or(0);
+        params.capture_shutter_s = md.exposure_time_s.unwrap_or(0.0);
+        params.film_enabled = self.active_film().is_some();
         params
     }
 
-    /// Top-center instrument header title, e.g. `"PLANAR 50 · f/1.4"` or `"BYPASS · NATIVE"`.
+    /// Top-center instrument header title, e.g. `"PLANAR 50 · f/1.4"` or `"PLANAR 50 · f/1.4 · PORTRA 400"`.
     pub fn header_title(&self) -> String {
-        match self.active_lens() {
+        let lens_part = match self.active_lens() {
             Some(lens) => {
                 if self.f_stop < 1.0 {
                     format!("{} · f/{:.2}", lens.short_name, self.f_stop)
@@ -362,6 +488,11 @@ impl PhotoSession {
                 }
             }
             None => "BYPASS · NATIVE".to_string(),
+        };
+        if let Some(film) = self.active_film() {
+            format!("{lens_part} · {}", film.short_name.to_ascii_uppercase())
+        } else {
+            lens_part
         }
     }
 
