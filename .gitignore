@@ -4,3 +4,4 @@
 *.jpg
 *.dng
 !resources/**
+!docs/**
